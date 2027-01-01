@@ -2126,7 +2126,7 @@ static void show_help(HWND hwnd) {
              L"每一步命中概率最高的格子，并不一定让整盘期望射击次数最少。推荐分数综合考虑当前命中概率、信息量、"
              L"命中后的追击与击沉确认，以及这一枪之后的估计剩余射击。红色越饱和，越建议作为下一步。"
              L"推荐射击的格子还会画上黑色叉号，格子中间的概率数字仍然可读。\n"
-             L"右键格子打开小菜单，可选命中、未命中或清除标记。被已放下舰标盖住的格子保持锁定。",
+             L"右键格子打开菜单，可选命中、未命中、清除标记。被已放下舰标盖住的格子不能改。",
              g_db_dir[0] ? g_db_dir : L"（尚未确定路径）", g_algo_path[0] ? g_algo_path : L"（尚未确定路径）");
     show_app_dialog(hwnd, L"说明：概率与推荐", text, 0);
 }
@@ -2388,7 +2388,7 @@ static void create_controls(HWND hwnd) {
     SendMessageW(g_announce, BM_SETCHECK, BST_CHECKED, 0);
 
     g_note = CreateWindowW(L"STATIC",
-                           L"右键格子可标注命中或未命中。击沉请把右侧舰标拖到棋盘上。",
+                           L"右键格子打开菜单，可选命中、未命中、清除标记。被已放下舰标盖住的格子不能改。击沉请把右侧舰标拖到棋盘上。",
                            WS_CHILD, 0, 0, 10, 10, hwnd, NULL, GetModuleHandleW(NULL), NULL);
     SendMessageW(g_note, WM_SETFONT, (WPARAM)g_font_small, TRUE);
 
@@ -2396,7 +2396,7 @@ static void create_controls(HWND hwnd) {
     SendMessageW(g_status, WM_SETFONT, (WPARAM)g_font, TRUE);
     g_help = CreateWindowW(
         L"STATIC",
-        L"右键格子打开菜单：命中、未命中、清除标记。被舰标盖住的格子不能改。每次标注后自动重算。"
+        L"右键格子打开菜单，可选命中、未命中、清除标记。被已放下舰标盖住的格子不能改。每次标注后自动重算。"
         L"格子数字是命中概率。黑叉标出推荐射击的格子。窗口可缩放或最大化；放不下时会出现滚动条。",
         WS_CHILD, 0, 0, 10, 10, hwnd, NULL, GetModuleHandleW(NULL), NULL);
     SendMessageW(g_help, WM_SETFONT, (WPARAM)g_font_small, TRUE);
