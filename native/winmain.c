@@ -81,6 +81,14 @@ static int g_dialog_kind;
 static wchar_t g_dialog_title[160];
 static wchar_t g_dialog_text[2048];
 static int g_dialog_text_h;
+static int g_dialog_show_board;
+static BsLayout g_dialog_layout;
+static int g_dialog_cell;
+static int g_dialog_label_w;
+static int g_dialog_label_h;
+static int g_dialog_legend_h;
+static int g_dialog_board_x;
+static int g_dialog_board_y;
 static HWND g_status;
 static HWND g_help;
 static HWND g_note;
@@ -1444,6 +1452,155 @@ static void draw_side(HDC hdc) {
 #define DLG_NO 3
 #define DLG_CANCEL 4
 
+static COLORREF opening_ship_color(int ship) {
+    static const COLORREF colors[8] = {
+        RGB(46, 92, 138),  RGB(28, 122, 108), RGB(156, 92, 42),  RGB(108, 72, 140),
+        RGB(46, 118, 64),  RGB(140, 64, 72),  RGB(70, 90, 120),  RGB(120, 100, 40),
+    };
+    if (ship < 0) {
+        ship = 0;
+    }
+    return colors[ship % 8];
+}
+
+static int opening_legend_height(HWND hwnd, int width) {
+    int swatch = scale_px(14);
+    int gap = scale_px(8);
+    int row_h = scale_px(22);
+    int x = 0;
+    int rows = 1;
+    int n = g_dialog_layout.n_ships;
+    if (n < 1) {
+        n = g_cfg.n_ships;
+    }
+    for (int s = 0; s < n; s++) {
+        const wchar_t *name = s < 5 ? SHIP_NAMES[s] : L"自定义舰";
+        int name_w = measure_text_w(hwnd, g_font_small ? g_font_small : g_font, name);
+        int need = swatch + scale_px(6) + name_w + gap;
+        if (x > 0 && x + need > width) {
+            rows++;
+            x = 0;
+        }
+        x += need;
+    }
+    return rows * row_h;
+}
+
+static void draw_opening_board(HDC hdc) {
+    int label_w = g_dialog_label_w;
+    int label_h = g_dialog_label_h;
+    int cell = g_dialog_cell;
+    int board_x = g_dialog_board_x + label_w;
+    int board_y = g_dialog_board_y + label_h;
+    unsigned char owner[BS_CELLS];
+    memset(owner, 0xff, sizeof(owner));
+    for (int s = 0; s < g_dialog_layout.n_ships; s++) {
+        int cells[6];
+        int n = bs_ship_cells(g_dialog_layout.row[s], g_dialog_layout.col[s], g_dialog_layout.lengths[s],
+                              g_dialog_layout.vertical[s], cells);
+        for (int k = 0; k < n; k++) {
+            if (cells[k] >= 0 && cells[k] < BS_CELLS) {
+                owner[cells[k]] = (unsigned char)s;
+            }
+        }
+    }
+
+    SetBkMode(hdc, TRANSPARENT);
+    SetTextColor(hdc, RGB(30, 30, 30));
+    SelectObject(hdc, g_font_small ? g_font_small : g_font);
+    for (int c = 0; c < BS_SIZE; c++) {
+        wchar_t lab[4];
+        swprintf(lab, 4, L"%d", c + 1);
+        RECT box = {board_x + c * cell, g_dialog_board_y, board_x + (c + 1) * cell, board_y};
+        DrawTextW(hdc, lab, -1, &box, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+    }
+    for (int r = 0; r < BS_SIZE; r++) {
+        wchar_t lab[2] = {(wchar_t)(L'A' + r), 0};
+        RECT box = {g_dialog_board_x, board_y + r * cell, board_x - scale_px(2), board_y + (r + 1) * cell};
+        DrawTextW(hdc, lab, -1, &box, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+    }
+
+    for (int r = 0; r < BS_SIZE; r++) {
+        for (int c = 0; c < BS_SIZE; c++) {
+            int i = cell_at(r, c);
+            RECT box = {board_x + c * cell, board_y + r * cell, board_x + (c + 1) * cell - 1,
+                        board_y + (r + 1) * cell - 1};
+            COLORREF fill = RGB(248, 244, 238);
+            if (owner[i] != 0xff) {
+                fill = opening_ship_color(owner[i]);
+            }
+            HBRUSH br = CreateSolidBrush(fill);
+            FillRect(hdc, &box, br);
+            DeleteObject(br);
+            HPEN pen = CreatePen(PS_SOLID, 1, RGB(120, 120, 120));
+            HPEN old = SelectObject(hdc, pen);
+            SelectObject(hdc, GetStockObject(NULL_BRUSH));
+            Rectangle(hdc, box.left, box.top, box.right + 1, box.bottom + 1);
+            SelectObject(hdc, old);
+            DeleteObject(pen);
+        }
+    }
+
+    for (int s = 0; s < g_dialog_layout.n_ships; s++) {
+        int cells[6];
+        int n = bs_ship_cells(g_dialog_layout.row[s], g_dialog_layout.col[s], g_dialog_layout.lengths[s],
+                              g_dialog_layout.vertical[s], cells);
+        if (n <= 0) {
+            continue;
+        }
+        int r0 = cells[0] / BS_SIZE, c0 = cells[0] % BS_SIZE;
+        int r1 = cells[n - 1] / BS_SIZE, c1 = cells[n - 1] % BS_SIZE;
+        if (r1 < r0) {
+            int tmp = r0;
+            r0 = r1;
+            r1 = tmp;
+        }
+        if (c1 < c0) {
+            int tmp = c0;
+            c0 = c1;
+            c1 = tmp;
+        }
+        HPEN pen = CreatePen(PS_SOLID, 2, RGB(24, 24, 28));
+        HPEN old = SelectObject(hdc, pen);
+        SelectObject(hdc, GetStockObject(NULL_BRUSH));
+        Rectangle(hdc, board_x + c0 * cell + 1, board_y + r0 * cell + 1, board_x + (c1 + 1) * cell - 1,
+                  board_y + (r1 + 1) * cell - 1);
+        SelectObject(hdc, old);
+        DeleteObject(pen);
+    }
+}
+
+static void draw_opening_legend(HDC hdc, int x, int y, int width) {
+    int swatch = scale_px(14);
+    int gap = scale_px(8);
+    int row_h = scale_px(22);
+    int cx = x;
+    int cy = y;
+    SelectObject(hdc, g_font_small ? g_font_small : g_font);
+    SetTextColor(hdc, RGB(30, 30, 30));
+    for (int s = 0; s < g_dialog_layout.n_ships; s++) {
+        const wchar_t *name = s < 5 ? SHIP_NAMES[s] : L"自定义舰";
+        int name_w = measure_text_w(g_dialog ? g_dialog : g_hwnd, g_font_small ? g_font_small : g_font, name);
+        int need = swatch + scale_px(6) + name_w + gap;
+        if (cx > x && cx + need > x + width) {
+            cx = x;
+            cy += row_h;
+        }
+        RECT chip = {cx, cy + scale_px(3), cx + swatch, cy + scale_px(3) + swatch};
+        HBRUSH br = CreateSolidBrush(opening_ship_color(s));
+        FillRect(hdc, &chip, br);
+        DeleteObject(br);
+        HPEN pen = CreatePen(PS_SOLID, 1, RGB(24, 24, 28));
+        HPEN old = SelectObject(hdc, pen);
+        SelectObject(hdc, GetStockObject(NULL_BRUSH));
+        Rectangle(hdc, chip.left, chip.top, chip.right, chip.bottom);
+        SelectObject(hdc, old);
+        DeleteObject(pen);
+        TextOutW(hdc, cx + swatch + scale_px(6), cy + scale_px(2), name, (int)wcslen(name));
+        cx += need;
+    }
+}
+
 static LRESULT CALLBACK DialogProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
     switch (msg) {
     case WM_PAINT: {
@@ -1461,6 +1618,11 @@ static LRESULT CALLBACK DialogProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lP
         g_wrap_unclipped = 1;
         wrap_text(hdc, g_dialog_text, rc.right - scale_px(32), scale_px(16), scale_px(48), text_line_height(hdc), 1);
         g_wrap_unclipped = 0;
+        if (g_dialog_show_board) {
+            draw_opening_board(hdc);
+            draw_opening_legend(hdc, scale_px(16), g_dialog_board_y + g_dialog_label_h + BS_SIZE * g_dialog_cell + scale_px(8),
+                                rc.right - scale_px(32));
+        }
         EndPaint(hwnd, &ps);
         return 0;
     }
@@ -1508,7 +1670,36 @@ static int show_app_dialog(HWND owner, const wchar_t *title, const wchar_t *text
         registered = 1;
     }
 
+    RECT work;
+    SystemParametersInfoW(SPI_GETWORKAREA, 0, &work, 0);
+    int work_w = work.right - work.left;
+    int work_h = work.bottom - work.top;
+    int max_client_w = work_w - 24;
+    int max_client_h = work_h - 40;
+    if (max_client_w < 320) {
+        max_client_w = 320;
+    }
+    if (max_client_h < 220) {
+        max_client_h = 220;
+    }
+
     int client_w = scale_px(560);
+    g_dialog_label_w = scale_px(22);
+    g_dialog_label_h = scale_px(20);
+    g_dialog_cell = scale_px(28);
+    g_dialog_legend_h = 0;
+    if (g_dialog_show_board) {
+        int board_need = scale_px(32) + g_dialog_label_w + BS_SIZE * g_dialog_cell;
+        if (client_w < board_need) {
+            client_w = board_need;
+        }
+        if (client_w < scale_px(620)) {
+            client_w = scale_px(620);
+        }
+    }
+    if (client_w > max_client_w) {
+        client_w = max_client_w;
+    }
     int text_w = client_w - scale_px(32);
     int text_h = wrapped_text_height(owner, g_font, text, text_w) + 8;
     if (text_h < 48) {
@@ -1519,19 +1710,39 @@ static int show_app_dialog(HWND owner, const wchar_t *title, const wchar_t *text
     wcsncpy(g_dialog_text, text ? text : L"", 2047);
     g_dialog_text[2047] = 0;
     g_dialog_text_h = text_h;
-    int client_h = scale_px(16) + scale_px(32) + text_h + scale_px(16) + scale_px(36) + scale_px(16);
-    RECT work;
-    SystemParametersInfoW(SPI_GETWORKAREA, 0, &work, 0);
-    int max_client_h = (work.bottom - work.top) - 40;
-    if (max_client_h < 220) {
-        max_client_h = 220;
-    }
-    if (client_h > max_client_h) {
-        text_h -= client_h - max_client_h;
-        if (text_h < 80) {
-            text_h = 80;
+
+    int board_block = 0;
+    if (g_dialog_show_board) {
+        g_dialog_legend_h = opening_legend_height(owner, text_w);
+        int chrome = scale_px(16) + scale_px(32) + text_h + scale_px(10) + scale_px(8) + g_dialog_legend_h +
+                     scale_px(16) + scale_px(36) + scale_px(16);
+        int room = max_client_h - chrome - g_dialog_label_h;
+        int fit_cell = room / BS_SIZE;
+        if (fit_cell < g_dialog_cell) {
+            g_dialog_cell = fit_cell;
         }
-        client_h = scale_px(16) + scale_px(32) + text_h + scale_px(16) + scale_px(36) + scale_px(16);
+        if (g_dialog_cell < scale_px(18)) {
+            g_dialog_cell = scale_px(18);
+        }
+        int board_w = g_dialog_label_w + BS_SIZE * g_dialog_cell;
+        if (board_w + scale_px(32) > client_w) {
+            g_dialog_cell = (client_w - scale_px(32) - g_dialog_label_w) / BS_SIZE;
+            if (g_dialog_cell < 16) {
+                g_dialog_cell = 16;
+            }
+            board_w = g_dialog_label_w + BS_SIZE * g_dialog_cell;
+        }
+        g_dialog_board_x = (client_w - board_w) / 2;
+        if (g_dialog_board_x < scale_px(12)) {
+            g_dialog_board_x = scale_px(12);
+        }
+        g_dialog_board_y = scale_px(48) + text_h + scale_px(8);
+        board_block = g_dialog_label_h + BS_SIZE * g_dialog_cell + scale_px(8) + g_dialog_legend_h + scale_px(8);
+    }
+
+    int client_h = scale_px(16) + scale_px(32) + text_h + board_block + scale_px(16) + scale_px(36) + scale_px(16);
+    if (client_h > max_client_h) {
+        client_h = max_client_h;
     }
 
     RECT frame = {0, 0, client_w, client_h};
@@ -1611,7 +1822,7 @@ static void show_help(HWND hwnd) {
              L"把右侧敌方舰标拖到棋盘上，盖住被击沉的那一艘。两艘舰并排时，各用自己的舰标，不会再把连在一起的命中格当成一艘更长的舰。\n"
              L"舰标盖住的格子按命中计算，不能改标注。把舰标拖回右侧会恢复原来的命中、未命中或未射击状态。\n\n"
              L"开局布阵和战绩库\n"
-             L"“推荐开局布阵”每次从估计胜率最高的一批布局里随机给出一个。本地库为空时，胜率来自先验模拟，不是实测胜率。\n"
+             L"“推荐开局布阵”每次从估计胜率最高的一批布局里随机给出一个，并用带行列标注的棋盘图显示。本地库为空时，胜率来自先验模拟，不是实测胜率。\n"
              L"战绩库只存在本机：%ls\n\n"
              L"为什么不采用纯贪心\n"
              L"每一步命中概率最高的格子，并不一定让整盘期望射击次数最少。推荐分数综合考虑当前命中概率、信息量、"
@@ -1648,22 +1859,6 @@ static int save_database(void) {
     return bs_db_store_w(&g_db, g_db_path);
 }
 
-static void format_layout(const BsLayout *layout, wchar_t *out, int cap) {
-    out[0] = 0;
-    int used = 0;
-    for (int s = 0; s < layout->n_ships && used < cap - 80; s++) {
-        int cells[6];
-        int n = bs_ship_cells(layout->row[s], layout->col[s], layout->lengths[s], layout->vertical[s], cells);
-        if (n <= 0) {
-            continue;
-        }
-        const wchar_t *name = s < 5 ? SHIP_NAMES[s] : L"自定义舰";
-        used += swprintf(out + used, cap - used, L"%ls：%c%d 到 %c%d，%ls\n", name, L'A' + cells[0] / 10,
-                         (cells[0] % 10) + 1, L'A' + cells[n - 1] / 10, (cells[n - 1] % 10) + 1,
-                         layout->vertical[s] ? L"竖放" : L"横放");
-    }
-}
-
 static void recommend_opening(HWND hwnd) {
     g_open_seed = g_open_seed * 1664525u + 1013904223u + (unsigned)GetTickCount();
     if (!bs_recommend_opening(&g_cfg, &g_db, g_open_seed, &g_opening)) {
@@ -1671,8 +1866,6 @@ static void recommend_opening(HWND hwnd) {
         return;
     }
     g_opening_ready = 1;
-    wchar_t layout_text[700];
-    format_layout(&g_opening.layout, layout_text, 700);
     wchar_t text[1800];
     if (g_opening.db_games <= 0) {
         swprintf(text, 1800,
@@ -1680,24 +1873,27 @@ static void recommend_opening(HWND hwnd) {
                  L"本次只随机生成了 %d 个合法布局，并在这批布局里比较；这不是对全部合法布阵的穷尽比较。\n"
                  L"先验假设：对手按开局占用率先打高概率格，命中后追击相邻未射击格；双方轮流，我方先手。"
                  L"若对手清盘所需射击次数不少于我方，这局模拟记为我方不落后。平局因此计入。\n"
-                 L"本布局只模拟了 %d 局，其中 %d 局我方不落后。样本很小，这个比例不能当成胜率。\n\n%ls",
-                 g_opening.candidates, g_opening.prior_played, g_opening.prior_wins, layout_text);
+                 L"本布局只模拟了 %d 局，其中 %d 局我方不落后。样本很小，这个比例不能当成胜率。",
+                 g_opening.candidates, g_opening.prior_played, g_opening.prior_wins);
     } else if (!g_opening.used_history) {
         swprintf(text, 1800,
                  L"本地已有 %d 局，但没有与此布阵足够接近的我方布阵。下面只报告有限的先验模拟，不是实测胜率。\n"
                  L"本次从 %d 个随机合法布局中选取。相近指我方舰格重合数至少达到舰格总数减 5。\n"
-                 L"本布局只模拟了 %d 局，其中 %d 局我方不落后。样本很小，这个比例不能当成胜率。\n\n%ls",
-                 g_opening.db_games, g_opening.candidates, g_opening.prior_played, g_opening.prior_wins, layout_text);
+                 L"本布局只模拟了 %d 局，其中 %d 局我方不落后。样本很小，这个比例不能当成胜率。",
+                 g_opening.db_games, g_opening.candidates, g_opening.prior_played, g_opening.prior_wins);
     } else {
         swprintf(text, 1800,
                  L"下面是有限样本的混合参考，不是实测胜率，也不能当成可靠胜率。\n"
                  L"先验只模拟了 %d 局，其中 %d 局我方不落后。本地相近布阵 %d 局，其中 %d 胜。"
                  L"混合时先验按 8 局权重计入。\n"
-                 L"本次从 %d 个随机合法布局中选取。相近指我方舰格重合数至少达到舰格总数减 5。\n\n%ls",
+                 L"本次从 %d 个随机合法布局中选取。相近指我方舰格重合数至少达到舰格总数减 5。",
                  g_opening.prior_played, g_opening.prior_wins, g_opening.similar_n, g_opening.similar_wins,
-                 g_opening.candidates, layout_text);
+                 g_opening.candidates);
     }
+    g_dialog_layout = g_opening.layout;
+    g_dialog_show_board = 1;
     show_app_dialog(hwnd, L"推荐开局布阵", text, 0);
+    g_dialog_show_board = 0;
 }
 
 static void adopt_opening(HWND hwnd) {
