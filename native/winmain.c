@@ -2,6 +2,7 @@
 #define _UNICODE
 #define WIN32_LEAN_AND_MEAN
 
+#include "advisor.h"
 #include "engine.h"
 
 #include <windows.h>
@@ -23,14 +24,16 @@
 #define ID_TOUCH 109
 #define ID_ANNOUNCE 110
 #define ID_RECALC 111
+#define ID_OPENING 112
+#define ID_ADOPT 113
+#define ID_SAVE 114
 
 #define IDM_HIT 201
 #define IDM_MISS 202
 #define IDM_UNKNOWN 203
-#define IDM_SUNK 204
 
 #define MAX_UNDO 256
-#define SIDE_W 368
+#define SIDE_W 400
 #define MIN_CELL 26
 #define MAX_CELL 140
 
@@ -38,7 +41,19 @@ static const wchar_t *SHIP_NAMES[5] = {
     L"航空母舰(5)", L"战列舰(4)", L"驱逐舰(3)", L"潜艇(3)", L"巡逻艇(2)"};
 
 typedef struct {
+    int placed;
+    int row;
+    int col;
+    int vertical;
+    int before[6];
+} ShipIcon;
+
+typedef struct {
     BsBoard board;
+    ShipIcon icon[BS_MAX_SHIPS];
+    int cover[BS_CELLS];
+    int own_ready;
+    BsLayout own_layout;
 } Snapshot;
 
 typedef struct {
@@ -75,13 +90,15 @@ static HWND g_touch;
 static HWND g_announce;
 static HWND g_btn_miss;
 static HWND g_btn_hit;
-static HWND g_btn_sunk;
 static HWND g_btn_clear;
 static HWND g_btn_undo;
 static HWND g_btn_new;
 static HWND g_btn_help;
 static HWND g_btn_recalc;
 static HWND g_btn_apply;
+static HWND g_btn_opening;
+static HWND g_btn_adopt;
+static HWND g_btn_save;
 static HFONT g_font;
 static HFONT g_font_small;
 static HFONT g_font_title;
@@ -111,6 +128,22 @@ static int g_font_px = 18;
 static int g_font_small_px = 15;
 static int g_font_title_px = 24;
 static int g_side_stretch;
+static ShipIcon g_icon[BS_MAX_SHIPS];
+static int g_cover[BS_CELLS];
+static RECT g_tray_rc[BS_MAX_SHIPS];
+static int g_drag_ship = -1;
+static int g_drag_from_board;
+static int g_drag_vertical;
+static int g_drag_x;
+static int g_drag_y;
+static BsDatabase g_db;
+static wchar_t g_db_path[MAX_PATH];
+static wchar_t g_db_dir[MAX_PATH];
+static BsOpeningPick g_opening;
+static int g_opening_ready;
+static int g_own_ready;
+static BsLayout g_own_layout;
+static unsigned g_open_seed = 1;
 
 static void layout_controls(HWND hwnd);
 
@@ -143,13 +176,15 @@ static void apply_font(HWND hwnd, HFONT font) {
 static void refresh_control_fonts(void) {
     apply_font(g_btn_miss, g_font);
     apply_font(g_btn_hit, g_font);
-    apply_font(g_btn_sunk, g_font);
     apply_font(g_btn_clear, g_font);
     apply_font(g_btn_undo, g_font);
     apply_font(g_btn_new, g_font);
     apply_font(g_btn_help, g_font);
     apply_font(g_btn_recalc, g_font);
     apply_font(g_btn_apply, g_font);
+    apply_font(g_btn_opening, g_font);
+    apply_font(g_btn_adopt, g_font);
+    apply_font(g_btn_save, g_font);
     apply_font(g_fleet_label, g_font);
     for (int i = 0; i < 5; i++) {
         apply_font(g_fleet_edit[i], g_font);
@@ -226,8 +261,9 @@ static void update_scale_metrics(void) {
         g_label_h = g_font_small_px + scale_px(6);
     }
     g_gap = scale_px(18);
-    g_head_h = scale_px(220);
-    int head_need = scale_px(26) + 5 * scale_px(22) + scale_px(8) + 3 * scale_px(22) + scale_px(12);
+    g_head_h = scale_px(448);
+    int head_need = scale_px(26) + 5 * scale_px(22) + scale_px(8) + 3 * scale_px(22) + scale_px(10) +
+                    scale_px(24) + 5 * scale_px(28) + scale_px(52);
     if (g_head_h < head_need) {
         g_head_h = head_need;
     }
@@ -249,18 +285,69 @@ static void set_status(const wchar_t *text) {
     }
 }
 
+static void capture_snapshot(Snapshot *snap) {
+    snap->board = g_board;
+    memcpy(snap->icon, g_icon, sizeof(g_icon));
+    memcpy(snap->cover, g_cover, sizeof(g_cover));
+    snap->own_ready = g_own_ready;
+    snap->own_layout = g_own_layout;
+}
+
+static void restore_snapshot(const Snapshot *snap) {
+    g_board = snap->board;
+    memcpy(g_icon, snap->icon, sizeof(g_icon));
+    memcpy(g_cover, snap->cover, sizeof(g_cover));
+    g_own_ready = snap->own_ready;
+    g_own_layout = snap->own_layout;
+}
+
 static void push_undo(void) {
     if (g_undo_n < MAX_UNDO) {
-        g_undo[g_undo_n].board = g_board;
+        capture_snapshot(&g_undo[g_undo_n]);
         g_undo_n++;
     } else {
         memmove(&g_undo[0], &g_undo[1], sizeof(Snapshot) * (MAX_UNDO - 1));
-        g_undo[MAX_UNDO - 1].board = g_board;
+        capture_snapshot(&g_undo[MAX_UNDO - 1]);
+    }
+}
+
+static void apply_history_to_recommendation(void) {
+    double prior[BS_CELLS];
+    int games = 0;
+    bs_enemy_history(&g_db, prior, &games);
+    if (games <= 0 || strcmp(g_result.mode, "hunt") != 0) {
+        return;
+    }
+    double max_prior = 0.0;
+    for (int i = 0; i < BS_CELLS; i++) {
+        if (prior[i] > max_prior) {
+            max_prior = prior[i];
+        }
+    }
+    if (max_prior <= 0.0) {
+        return;
+    }
+    int best = g_result.best_cell;
+    double best_score = -1.0;
+    for (int i = 0; i < BS_CELLS; i++) {
+        if (g_board.cells[i] != BS_UNKNOWN || g_cover[i] >= 0) {
+            continue;
+        }
+        double blended = 0.78 * g_result.rec_score[i] + 0.22 * (prior[i] / max_prior);
+        g_result.rec_score[i] = blended;
+        if (blended > best_score) {
+            best_score = blended;
+            best = i;
+        }
+    }
+    if (best >= 0) {
+        g_result.best_cell = best;
     }
 }
 
 static void analyze_now(void) {
     bs_analyze(&g_cfg, &g_board, &g_result);
+    apply_history_to_recommendation();
     wchar_t buf[512];
     wchar_t best[8] = L"—";
     wchar_t greedy[8] = L"—";
@@ -277,121 +364,115 @@ static void analyze_now(void) {
         mode = L"已结束";
     }
     const wchar_t *how = g_result.exact ? L"精确枚举" : L"一致布局抽样";
-    swprintf(buf, 512, L"推荐下一步：%ls    最高命中率格：%ls\n模式：%ls    计算：%ls    布局数：%llu", best, greedy,
-             mode, how, (unsigned long long)g_result.configurations);
+    int hist_games = 0;
+    bs_enemy_history(&g_db, NULL, &hist_games);
+    if (hist_games > 0 && strcmp(g_result.mode, "hunt") == 0) {
+        swprintf(buf, 512,
+                 L"推荐下一步：%ls    最高命中率格：%ls\n模式：%ls    计算：%ls    布局数：%llu\n搜索推荐已结合本地 %d 局完整敌方布阵；格子数字仍是当前标注下的命中概率。",
+                 best, greedy, mode, how, (unsigned long long)g_result.configurations, hist_games);
+    } else {
+        swprintf(buf, 512, L"推荐下一步：%ls    最高命中率格：%ls\n模式：%ls    计算：%ls    布局数：%llu", best, greedy,
+                 mode, how, (unsigned long long)g_result.configurations);
+    }
     set_status(buf);
     if (g_hwnd) {
         layout_controls(g_hwnd);
     }
 }
 
-static int connected_hits(int start, int *out, int maxn) {
-    int seen[BS_CELLS] = {0};
-    int stack[BS_CELLS];
-    int sp = 0;
-    int n = 0;
-    if (g_board.cells[start] != BS_HIT && g_board.cells[start] != BS_SUNK) {
-        return 0;
-    }
-    stack[sp++] = start;
-    seen[start] = 1;
-    while (sp > 0) {
-        int cur = stack[--sp];
-        if (n < maxn) {
-            out[n++] = cur;
-        }
-        int r = cur / 10, c = cur % 10;
-        const int dr[4] = {-1, 1, 0, 0};
-        const int dc[4] = {0, 0, -1, 1};
-        for (int k = 0; k < 4; k++) {
-            int rr = r + dr[k], cc = c + dc[k];
-            if (rr < 0 || rr > 9 || cc < 0 || cc > 9) {
-                continue;
-            }
-            int nb = cell_at(rr, cc);
-            if (!seen[nb] && (g_board.cells[nb] == BS_HIT || g_board.cells[nb] == BS_SUNK)) {
-                seen[nb] = 1;
-                stack[sp++] = nb;
-            }
-        }
-    }
-    return n;
-}
-
 static int wrapped_text_height(HWND hwnd, HFONT font, const wchar_t *text, int width);
 static int show_app_dialog(HWND owner, const wchar_t *title, const wchar_t *text, int kind);
 
-static int choose_sunk_ship(HWND hwnd, int length) {
-    int candidates[BS_MAX_SHIPS];
-    int n = 0;
-    for (int i = 0; i < g_cfg.n_ships; i++) {
-        if (((g_board.sunk_mask >> i) & 1) == 0 && g_cfg.lengths[i] == length) {
-            candidates[n++] = i;
-        }
+static void reset_icons(void) {
+    memset(g_icon, 0, sizeof(g_icon));
+    for (int i = 0; i < BS_CELLS; i++) {
+        g_cover[i] = -1;
     }
-    if (n == 0) {
-        show_app_dialog(hwnd, L"无法确认击沉", L"没有剩余的该长度舰只可标记为击沉。请检查标注或舰队设置。", 0);
-        return -1;
-    }
-    if (n == 1) {
-        return candidates[0];
-    }
-    wchar_t msg[256];
-    swprintf(msg, 256, L"有 %d 艘长度为 %d 的舰尚未击沉。\n选择“是”记为第一艘匹配舰，选择“否”记为第二艘。", n,
-             length);
-    int ans = show_app_dialog(hwnd, L"确认被击沉的舰", msg, 1);
-    if (ans == IDYES) {
-        return candidates[0];
-    }
-    if (ans == IDNO) {
-        return candidates[1];
-    }
-    return -1;
 }
 
-static void apply_sunk_at(HWND hwnd, int cell) {
-    int group[BS_CELLS];
-    int n = connected_hits(cell, group, BS_CELLS);
-    if (n <= 0) {
-        show_app_dialog(hwnd, L"击沉", L"请先把该舰的命中格标出来，再确认击沉。", 0);
+static int icon_cells(int ship, int row, int col, int vertical, int *cells) {
+    if (ship < 0 || ship >= g_cfg.n_ships) {
+        return 0;
+    }
+    return bs_ship_cells(row, col, g_cfg.lengths[ship], vertical, cells);
+}
+
+static int placement_overlaps_other(int ship, const int *cells, int n) {
+    for (int other = 0; other < g_cfg.n_ships; other++) {
+        if (other == ship || !g_icon[other].placed) {
+            continue;
+        }
+        int other_cells[6];
+        int on = icon_cells(other, g_icon[other].row, g_icon[other].col, g_icon[other].vertical, other_cells);
+        if (bs_cells_overlap(cells, n, other_cells, on)) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static void return_icon_to_tray(int ship) {
+    if (ship < 0 || ship >= g_cfg.n_ships || !g_icon[ship].placed) {
         return;
     }
-    int ship = choose_sunk_ship(hwnd, n);
-    if (ship < 0) {
-        return;
+    int cells[6];
+    int n = icon_cells(ship, g_icon[ship].row, g_icon[ship].col, g_icon[ship].vertical, cells);
+    for (int k = 0; k < n; k++) {
+        int cell = cells[k];
+        g_board.cells[cell] = g_icon[ship].before[k];
+        g_board.sunk_owner[cell] = -1;
+        g_board.hit_ship[cell] = -1;
+        g_cover[cell] = -1;
+    }
+    g_board.sunk_mask &= ~(1 << ship);
+    g_icon[ship].placed = 0;
+}
+
+static int try_place_icon(HWND hwnd, int ship, int row, int col, int vertical) {
+    int cells[6];
+    int n = icon_cells(ship, row, col, vertical, cells);
+    if (n != g_cfg.lengths[ship]) {
+        show_app_dialog(hwnd, L"无法放下舰标", L"这艘舰会超出棋盘。请换一个格子，或先右键旋转。", 0);
+        return 0;
+    }
+    if (placement_overlaps_other(ship, cells, n)) {
+        show_app_dialog(hwnd, L"无法放下舰标", L"这里会和另一艘已放下的舰标重叠。请换位置，或先把那艘舰标拖回右侧。", 0);
+        return 0;
+    }
+    for (int k = 0; k < n; k++) {
+        if (g_board.cells[cells[k]] == BS_MISS) {
+            show_app_dialog(hwnd, L"无法放下舰标", L"舰标不能盖住已经标成未命中的格子。", 0);
+            return 0;
+        }
     }
     push_undo();
-    for (int i = 0; i < n; i++) {
-        g_board.cells[group[i]] = BS_SUNK;
-        g_board.sunk_owner[group[i]] = ship;
-        g_board.hit_ship[group[i]] = ship;
+    g_icon[ship].placed = 1;
+    g_icon[ship].row = row;
+    g_icon[ship].col = col;
+    g_icon[ship].vertical = vertical;
+    for (int k = 0; k < n; k++) {
+        int cell = cells[k];
+        g_icon[ship].before[k] = g_board.cells[cell];
+        g_board.cells[cell] = BS_SUNK;
+        g_board.sunk_owner[cell] = ship;
+        g_board.hit_ship[cell] = ship;
+        g_cover[cell] = ship;
     }
     g_board.sunk_mask |= 1 << ship;
     analyze_now();
     InvalidateRect(hwnd, NULL, FALSE);
+    return 1;
 }
 
 static void paint_cell(HWND hwnd, int cell, int state) {
     if (cell < 0 || cell >= BS_CELLS) {
         return;
     }
-    if (state == BS_SUNK) {
-        apply_sunk_at(hwnd, cell);
+    if (g_cover[cell] >= 0) {
+        show_app_dialog(hwnd, L"格子已锁定", L"这格被已击沉的舰标盖住，按命中计算，不能改标注。把该舰标拖回右侧即可恢复原来的命中、未命中或未射击状态。", 0);
         return;
     }
     push_undo();
-    if (g_board.cells[cell] == BS_SUNK) {
-        int owner = g_board.sunk_owner[cell];
-        for (int i = 0; i < BS_CELLS; i++) {
-            if (g_board.sunk_owner[i] == owner) {
-                g_board.cells[i] = BS_HIT;
-                g_board.sunk_owner[i] = -1;
-            }
-        }
-        if (owner >= 0) {
-            g_board.sunk_mask &= ~(1 << owner);
-        }
-    }
     g_board.cells[cell] = state;
     if (state != BS_HIT) {
         g_board.hit_ship[cell] = -1;
@@ -554,9 +635,9 @@ static int side_controls_height(int note_h) {
     int check_h = g_font_px + scale_px(8);
     int row = btn_h + scale_px(6);
     int label_h = g_font_px + scale_px(6);
-    int controls = row + row + btn_h + scale_px(12) + label_h + scale_px(6) + btn_h + scale_px(8) + check_h +
-                   scale_px(4) + check_h + scale_px(8) + note_h;
-    int minimum = scale_px(216) + note_h;
+    int controls = row + row + row + row + btn_h + scale_px(12) + label_h + scale_px(6) + btn_h + scale_px(8) +
+                   check_h + scale_px(4) + check_h + scale_px(8) + note_h;
+    int minimum = scale_px(280) + note_h;
     return controls > minimum ? controls : minimum;
 }
 
@@ -613,47 +694,40 @@ static void compute_layout(HWND hwnd) {
     int cell = cell_by_w < cell_by_h ? cell_by_w : cell_by_h;
     cell = clamp_int(cell, MIN_CELL, MAX_CELL);
 
-    int board_px = 0;
-    int board_x = 0;
+    int board_px = cell * 10;
+    int board_x = margin + g_label_w;
     int side_x = 0;
     int side_y = board_y;
     int used_w = 0;
     int block_bottom = 0;
-    for (;;) {
-        board_px = cell * 10;
-        board_x = margin + g_label_w;
-        if (stacked) {
-            side_x = margin;
-            side_y = board_y + board_px + scale_px(16);
-            g_side_w = client_w - margin * 2;
-            if (g_side_w < min_side) {
-                g_side_w = min_side;
-            }
-            used_w = client_w;
-            if (board_x + board_px + margin > used_w) {
-                used_w = board_x + board_px + margin;
-            }
-            if (side_x + g_side_w + margin > used_w) {
-                used_w = side_x + g_side_w + margin;
-            }
-            block_bottom = side_y + side_needed;
-        } else {
-            side_x = board_x + board_px + g_gap;
-            side_y = board_y;
-            g_side_w = client_w - margin - side_x;
-            if (g_side_w < min_side) {
-                g_side_w = min_side;
-            }
+    /* Keep the board as large as the window allows. A tall side panel scrolls
+       instead of shrinking the board down to the minimum cell size. */
+    if (stacked) {
+        side_x = margin;
+        side_y = board_y + board_px + scale_px(16);
+        g_side_w = client_w - margin * 2;
+        if (g_side_w < min_side) {
+            g_side_w = min_side;
+        }
+        used_w = client_w;
+        if (board_x + board_px + margin > used_w) {
+            used_w = board_x + board_px + margin;
+        }
+        if (side_x + g_side_w + margin > used_w) {
             used_w = side_x + g_side_w + margin;
-            int board_bottom = board_y + board_px;
-            int side_bottom = side_y + side_needed;
-            block_bottom = board_bottom > side_bottom ? board_bottom : side_bottom;
         }
-        int content_h = block_bottom + reserved_below;
-        if (stacked || content_h <= client_h || cell <= MIN_CELL) {
-            break;
+        block_bottom = side_y + side_needed;
+    } else {
+        side_x = board_x + board_px + g_gap;
+        side_y = board_y;
+        g_side_w = client_w - margin - side_x;
+        if (g_side_w < min_side) {
+            g_side_w = min_side;
         }
-        cell--;
+        used_w = side_x + g_side_w + margin;
+        int board_bottom = board_y + board_px;
+        int side_bottom = side_y + side_needed;
+        block_bottom = board_bottom > side_bottom ? board_bottom : side_bottom;
     }
     note_w = g_side_w - scale_px(18);
     if (note_w < 80) {
@@ -762,6 +836,19 @@ static void layout_controls(HWND hwnd) {
     }
     g_laying_out = 1;
     compute_layout(hwnd);
+#ifdef ADVISOR_LAYOUT_LOG
+    {
+        RECT rc;
+        GetClientRect(hwnd, &rc);
+        FILE *fp = fopen("Z:\\tmp\\advisor-layout.log", "a");
+        if (fp) {
+            fprintf(fp, "client %ld %ld cell %d scale %d side %d scroll %d %d footer %d\n",
+                    (long)rc.right, (long)rc.bottom, g_layout.cell, g_ui_scale, g_side_w, g_scroll_x, g_scroll_y,
+                    g_footer_h);
+            fclose(fp);
+        }
+    }
+#endif
     update_scrollbars(hwnd);
     /* Scrollbars can change the client size; measure again with the final client. */
     compute_layout(hwnd);
@@ -781,18 +868,21 @@ static void layout_controls(HWND hwnd) {
     }
     place(g_btn_miss, x, y, bw, bh);
     place(g_btn_hit, x + bw + gap_b, y, bw, bh);
-    place(g_btn_sunk, x + (bw + gap_b) * 2, y, g_side_w - (bw + gap_b) * 2, bh);
+    place(g_btn_clear, x + (bw + gap_b) * 2, y, g_side_w - (bw + gap_b) * 2, bh);
     int bw2 = (g_side_w - gap_b * 3) / 4;
     if (bw2 < scale_px(72)) {
         bw2 = scale_px(72);
     }
-    place(g_btn_clear, x, y + row, bw2, bh);
-    place(g_btn_undo, x + bw2 + gap_b, y + row, bw2, bh);
-    place(g_btn_new, x + (bw2 + gap_b) * 2, y + row, bw2, bh);
-    place(g_btn_help, x + (bw2 + gap_b) * 3, y + row, g_side_w - (bw2 + gap_b) * 3, bh);
-    place(g_btn_recalc, x, y + row * 2, bw2, bh);
+    place(g_btn_undo, x, y + row, bw2, bh);
+    place(g_btn_new, x + bw2 + gap_b, y + row, bw2, bh);
+    place(g_btn_help, x + (bw2 + gap_b) * 2, y + row, bw2, bh);
+    place(g_btn_recalc, x + (bw2 + gap_b) * 3, y + row, g_side_w - (bw2 + gap_b) * 3, bh);
+    int open_w = (g_side_w - gap_b) / 2;
+    place(g_btn_opening, x, y + row * 2, open_w, bh);
+    place(g_btn_adopt, x + open_w + gap_b, y + row * 2, g_side_w - open_w - gap_b, bh);
+    place(g_btn_save, x, y + row * 3, g_side_w, bh);
 
-    int fleet_y = y + row * 2 + bh + scale_px(12) + gap_extra;
+    int fleet_y = y + row * 3 + bh + scale_px(12) + gap_extra;
     int edit_w = scale_px(32);
     int edit_h = bh;
     int edit_step = scale_px(36);
@@ -1011,6 +1101,41 @@ static void draw_board(HDC hdc) {
             }
         }
     }
+    for (int s = 0; s < g_cfg.n_ships; s++) {
+        if (!g_icon[s].placed || (g_drag_ship == s && g_drag_from_board)) {
+            continue;
+        }
+        int cells[6];
+        int n = icon_cells(s, g_icon[s].row, g_icon[s].col, g_icon[s].vertical, cells);
+        if (n <= 0) {
+            continue;
+        }
+        int r0 = cells[0] / 10, c0 = cells[0] % 10;
+        int r1 = cells[n - 1] / 10, c1 = cells[n - 1] % 10;
+        RECT hull = {g_layout.board_x + c0 * cell + 3, g_layout.board_y + r0 * cell + 3,
+                     g_layout.board_x + (c1 + 1) * cell - 5, g_layout.board_y + (r1 + 1) * cell - 5};
+        if (!fully_in_view(hull.left, hull.top, hull.right - hull.left, hull.bottom - hull.top)) {
+            continue;
+        }
+        HBRUSH br = CreateSolidBrush(RGB(168, 168, 172));
+        FillRect(hdc, &hull, br);
+        DeleteObject(br);
+        HPEN pen = CreatePen(PS_SOLID, 2, RGB(90, 90, 96));
+        HPEN old = SelectObject(hdc, pen);
+        SelectObject(hdc, GetStockObject(NULL_BRUSH));
+        Rectangle(hdc, hull.left, hull.top, hull.right, hull.bottom);
+        SelectObject(hdc, old);
+        DeleteObject(pen);
+    }
+    if (g_drag_ship >= 0) {
+        int len = g_cfg.lengths[g_drag_ship];
+        int ghost_w = g_drag_vertical ? cell - 6 : len * cell - 6;
+        int ghost_h = g_drag_vertical ? len * cell - 6 : cell - 6;
+        RECT ghost = {g_drag_x - ghost_w / 2, g_drag_y - ghost_h / 2, g_drag_x + ghost_w / 2, g_drag_y + ghost_h / 2};
+        HBRUSH br = CreateSolidBrush(g_drag_from_board ? RGB(190, 190, 194) : RGB(46, 92, 138));
+        FillRect(hdc, &ghost, br);
+        DeleteObject(br);
+    }
 }
 
 static void draw_side(HDC hdc) {
@@ -1051,6 +1176,39 @@ static void draw_side(HDC hdc) {
     if (fully_in_view(x, y, text_w, line_h)) {
         TextOutW(hdc, x, y, L"推荐看整盘期望，不只看当前最高概率", 18);
     }
+    y += line_h + scale_px(8);
+    SelectObject(hdc, g_font);
+    if (fully_in_view(x, y, text_w, line_h)) {
+        TextOutW(hdc, x, y, L"敌方舰标：左键拖到棋盘", 12);
+    }
+    y += line_h;
+    int icon_h = scale_px(22);
+    int seg = scale_px(16);
+    for (int i = 0; i < g_cfg.n_ships; i++) {
+        int len = g_cfg.lengths[i];
+        int placed = g_icon[i].placed;
+        g_tray_rc[i].left = x;
+        g_tray_rc[i].top = y;
+        g_tray_rc[i].right = x + len * seg + scale_px(4);
+        g_tray_rc[i].bottom = y + icon_h;
+        COLORREF fill = placed ? RGB(176, 176, 176) : RGB(46, 92, 138);
+        HBRUSH br = CreateSolidBrush(fill);
+        RECT bar = g_tray_rc[i];
+        if (fully_in_view(bar.left, bar.top, bar.right - bar.left, bar.bottom - bar.top)) {
+            FillRect(hdc, &bar, br);
+        }
+        DeleteObject(br);
+        const wchar_t *name = i < 5 ? SHIP_NAMES[i] : L"自定义舰";
+        SetTextColor(hdc, placed ? RGB(120, 120, 120) : RGB(30, 30, 30));
+        int name_x = bar.right + scale_px(8);
+        if (fully_in_view(name_x, y, text_w - (name_x - x), icon_h)) {
+            TextOutW(hdc, name_x, y + scale_px(2), name, (int)wcslen(name));
+        }
+        y += icon_h + scale_px(6);
+    }
+    SetTextColor(hdc, RGB(70, 70, 70));
+    SelectObject(hdc, g_font_small);
+    wrap_text(hdc, L"按住左键时右键旋转。已放下的舰标变暗，只能拖回此处。", text_w, x, y, text_line_height(hdc), 1);
 }
 
 #define DLG_OK 1
@@ -1212,20 +1370,163 @@ static int show_app_dialog(HWND owner, const wchar_t *title, const wchar_t *text
 }
 
 static void show_help(HWND hwnd) {
-    show_app_dialog(
-        hwnd, L"说明：概率与推荐",
-        L"概率怎么算\n"
-        L"对每一个尚未射击的格子，工具会寻找与当前标注一致的合法舰队布局：舰只横竖放置、不重叠、不越界，"
-        L"并且覆盖所有尚未击沉的命中格。默认按 Hasbro 经典规则，允许舰只相邻。\n"
-        L"某格命中概率 = 覆盖该格的一致布局数 / 全部一致布局数。这不是“剩余舰格÷剩余空格”的均匀估计。\n"
-        L"开局空棋盘使用完整枚举得到的精确占用率。之后若一致布局太多、无法在短时间内穷尽，则对一致布局抽样，状态栏会写明“精确枚举”或“一致布局抽样”。\n\n"
-        L"为什么不采用纯贪心\n"
-        L"每一步命中概率最高的格子，并不一定让整盘期望射击次数最少。推荐分数综合考虑当前命中概率、信息量、"
-        L"命中后的追击与击沉确认，以及这一枪之后的估计剩余射击。红色越饱和，越建议作为下一步。\n\n"
-        L"标注方法\n"
-        L"右键格子打开菜单：命中、未命中、未确认、击沉。每次标注后会自动重算概率和推荐射击。"
-        L"菜单里保留“击沉”，是因为概率引擎需要知道哪一艘舰已被宣布击沉，才能从剩余舰队中去掉它。",
-        0);
+    wchar_t text[1800];
+    swprintf(text, 1800,
+             L"概率怎么算\n"
+             L"对每一个尚未射击的格子，工具会寻找与当前标注一致的合法舰队布局：舰只横竖放置、不重叠、不越界，"
+             L"并且覆盖所有尚未击沉的命中格。默认按 Hasbro 经典规则，允许舰只相邻。\n"
+             L"某格命中概率 = 覆盖该格的一致布局数 / 全部一致布局数。这不是“剩余舰格÷剩余空格”的均匀估计。\n"
+             L"开局空棋盘使用完整枚举得到的精确占用率。之后若一致布局太多、无法在短时间内穷尽，则对一致布局抽样，状态栏会写明“精确枚举”或“一致布局抽样”。\n\n"
+             L"击沉怎么记\n"
+             L"把右侧敌方舰标拖到棋盘上，盖住被击沉的那一艘。两艘舰并排时，各用自己的舰标，不会再把连在一起的命中格当成一艘更长的舰。\n"
+             L"舰标盖住的格子按命中计算，不能改标注。把舰标拖回右侧会恢复原来的命中、未命中或未射击状态。\n\n"
+             L"开局布阵和战绩库\n"
+             L"“推荐开局布阵”每次从估计胜率最高的一批布局里随机给出一个。本地库为空时，胜率来自先验模拟，不是实测胜率。\n"
+             L"战绩库只存在本机：%ls\n\n"
+             L"为什么不采用纯贪心\n"
+             L"每一步命中概率最高的格子，并不一定让整盘期望射击次数最少。推荐分数综合考虑当前命中概率、信息量、"
+             L"命中后的追击与击沉确认，以及这一枪之后的估计剩余射击。红色越饱和，越建议作为下一步。",
+             g_db_path[0] ? g_db_path : L"（尚未确定路径）");
+    show_app_dialog(hwnd, L"说明：概率与推荐", text, 0);
+}
+
+static void resolve_db_path(void) {
+    wchar_t base[MAX_PATH];
+    DWORD n = GetEnvironmentVariableW(L"LOCALAPPDATA", base, MAX_PATH);
+    if (n == 0 || n >= MAX_PATH) {
+        GetModuleFileNameW(NULL, base, MAX_PATH);
+        wchar_t *slash = wcsrchr(base, L'\\');
+        if (slash) {
+            *slash = 0;
+        }
+        swprintf(g_db_dir, MAX_PATH, L"%ls", base);
+        swprintf(g_db_path, MAX_PATH, L"%ls\\HasbroBattleshipAdvisor-games.txt", base);
+        return;
+    }
+    swprintf(g_db_dir, MAX_PATH, L"%ls\\HasbroBattleshipAdvisor", base);
+    swprintf(g_db_path, MAX_PATH, L"%ls\\games.txt", g_db_dir);
+}
+
+static void load_database(void) {
+    resolve_db_path();
+    CreateDirectoryW(g_db_dir, NULL);
+    bs_db_load_w(&g_db, g_db_path);
+}
+
+static int save_database(void) {
+    CreateDirectoryW(g_db_dir, NULL);
+    return bs_db_store_w(&g_db, g_db_path);
+}
+
+static void format_layout(const BsLayout *layout, wchar_t *out, int cap) {
+    out[0] = 0;
+    int used = 0;
+    for (int s = 0; s < layout->n_ships && used < cap - 80; s++) {
+        int cells[6];
+        int n = bs_ship_cells(layout->row[s], layout->col[s], layout->lengths[s], layout->vertical[s], cells);
+        if (n <= 0) {
+            continue;
+        }
+        const wchar_t *name = s < 5 ? SHIP_NAMES[s] : L"自定义舰";
+        used += swprintf(out + used, cap - used, L"%ls：%c%d 到 %c%d，%ls\n", name, L'A' + cells[0] / 10,
+                         (cells[0] % 10) + 1, L'A' + cells[n - 1] / 10, (cells[n - 1] % 10) + 1,
+                         layout->vertical[s] ? L"竖放" : L"横放");
+    }
+}
+
+static void recommend_opening(HWND hwnd) {
+    g_open_seed = g_open_seed * 1664525u + 1013904223u + (unsigned)GetTickCount();
+    if (!bs_recommend_opening(&g_cfg, &g_db, g_open_seed, &g_opening)) {
+        show_app_dialog(hwnd, L"开局布阵", L"当前舰队无法生成合法开局布阵。", 0);
+        return;
+    }
+    g_opening_ready = 1;
+    wchar_t layout_text[700];
+    format_layout(&g_opening.layout, layout_text, 700);
+    wchar_t text[1800];
+    if (g_opening.db_games <= 0) {
+        swprintf(text, 1800,
+                 L"本地战绩库为空。下面的估计胜率来自先验模拟，不是实测胜率。\n"
+                 L"本次只随机生成了 %d 个合法布局，并在这批布局里估计胜率最高的那些之中随机选一个；"
+                 L"这不是对全部合法布阵的穷尽比较。\n"
+                 L"先验假设：对手按开局占用率先打高概率格，命中后追击相邻未射击格；双方轮流，我方先手。"
+                 L"若对手清盘所需射击次数不少于我方，这局模拟记为我方不落后。平局因此计入。\n"
+                 L"本布局实际模拟 %d 局，其中 %d 局我方不落后，先验估计 %.0f%%。\n\n%ls",
+                 g_opening.candidates, g_opening.prior_played, g_opening.prior_wins, g_opening.prior_rate * 100.0,
+                 layout_text);
+    } else if (!g_opening.used_history) {
+        swprintf(text, 1800,
+                 L"本地已有 %d 局，但没有与此布阵足够接近的我方布阵，所以估计胜率仍来自先验模拟，不是实测胜率。\n"
+                 L"本次从 %d 个随机合法布局中，选取估计胜率最高的布局。相近指我方舰格重合数至少达到舰格总数减 5。\n"
+                 L"本布局实际模拟 %d 局，其中 %d 局我方不落后，先验估计 %.0f%%。\n\n%ls",
+                 g_opening.db_games, g_opening.candidates, g_opening.prior_played, g_opening.prior_wins,
+                 g_opening.win_rate * 100.0, layout_text);
+    } else {
+        swprintf(text, 1800,
+                 L"估计胜率 %.0f%%：先验 %.0f%%（实际模拟 %d 局，其中 %d 局我方不落后）"
+                 L"与本地 %d 局相近布阵（%d 胜）按局数混合。这不是单独的实测胜率。\n"
+                 L"本次从 %d 个随机合法布局中，选取混合估计胜率最高的布局。"
+                 L"相近指我方舰格重合数至少达到舰格总数减 5；混合时先验按 8 局权重计入。\n\n%ls",
+                 g_opening.win_rate * 100.0, g_opening.prior_rate * 100.0, g_opening.prior_played, g_opening.prior_wins,
+                 g_opening.similar_n, g_opening.similar_wins, g_opening.candidates, layout_text);
+    }
+    show_app_dialog(hwnd, L"推荐开局布阵", text, 0);
+}
+
+static void adopt_opening(HWND hwnd) {
+    if (!g_opening_ready) {
+        show_app_dialog(hwnd, L"采用布阵", L"请先点“推荐开局布阵”，确认布局后再采用。", 0);
+        return;
+    }
+    push_undo();
+    g_own_layout = g_opening.layout;
+    g_own_ready = 1;
+    show_app_dialog(hwnd, L"已采用开局布阵", L"本局我方布阵已记下。对局结束后可保存胜负，供以后的开局推荐使用。", 0);
+}
+
+static void save_finished_game(HWND hwnd) {
+    int ans = show_app_dialog(hwnd, L"保存本局", L"选择“是”表示本局获胜，选择“否”表示本局失败。战绩只写到本机数据库。", 1);
+    if (ans != IDYES && ans != IDNO) {
+        return;
+    }
+    BsGameRecord rec;
+    memset(&rec, 0, sizeof(rec));
+    rec.win = ans == IDYES;
+    rec.has_own = g_own_ready;
+    if (g_own_ready) {
+        bs_layout_occupancy(&g_own_layout, rec.own_occ);
+    }
+    int placed = 0;
+    int shots = 0;
+    for (int i = 0; i < g_cfg.n_ships; i++) {
+        if (g_icon[i].placed) {
+            placed++;
+            int cells[6];
+            int n = icon_cells(i, g_icon[i].row, g_icon[i].col, g_icon[i].vertical, cells);
+            for (int k = 0; k < n; k++) {
+                rec.enemy_occ[cells[k]] = 1;
+            }
+        }
+    }
+    rec.enemy_complete = placed == g_cfg.n_ships;
+    for (int i = 0; i < BS_CELLS; i++) {
+        if (g_board.cells[i] != BS_UNKNOWN || g_cover[i] >= 0) {
+            shots++;
+        }
+    }
+    rec.shots = shots;
+    if (!bs_db_add(&g_db, &rec) || !save_database()) {
+        show_app_dialog(hwnd, L"保存失败", L"无法写入本地战绩库。请确认该目录可写。", 0);
+        return;
+    }
+    analyze_now();
+    wchar_t msg[512];
+    swprintf(msg, 512, L"已保存。本地库现有 %d 局。\n文件：%ls\n%ls\n%ls", g_db.n, g_db_path,
+             rec.has_own ? L"已记录我方布阵，可用于以后的开局胜率。" : L"本局没有采用开局布阵，因此不更新开局胜率。",
+             rec.enemy_complete ? L"已记录完整敌方布阵，搜索推荐会参考这些格子的出现频率。"
+                                : L"敌方舰标未全部放下，本局不计入敌方布阵统计。");
+    show_app_dialog(hwnd, L"战绩已保存", msg, 0);
+    InvalidateRect(hwnd, NULL, FALSE);
 }
 
 static void apply_fleet_from_ui(HWND hwnd) {
@@ -1240,12 +1541,18 @@ static void apply_fleet_from_ui(HWND hwnd) {
         }
     }
     push_undo();
+    for (int i = 0; i < BS_MAX_SHIPS; i++) {
+        return_icon_to_tray(i);
+    }
+    reset_icons();
     for (int i = 0; i < 5; i++) {
         g_cfg.lengths[i] = lengths[i];
     }
     g_cfg.n_ships = 5;
     g_cfg.ships_may_touch = SendMessageW(g_touch, BM_GETCHECK, 0, 0) == BST_CHECKED;
     g_cfg.announce_hit_ship = SendMessageW(g_announce, BM_GETCHECK, 0, 0) == BST_CHECKED;
+    g_own_ready = 0;
+    g_opening_ready = 0;
     analyze_now();
     InvalidateRect(hwnd, NULL, TRUE);
 }
@@ -1260,13 +1567,15 @@ static HWND make_button(HWND parent, int id, const wchar_t *text) {
 static void create_controls(HWND hwnd) {
     g_btn_miss = make_button(hwnd, ID_MISS, L"未命中 (M)");
     g_btn_hit = make_button(hwnd, ID_HIT, L"命中 (H)");
-    g_btn_sunk = make_button(hwnd, ID_SUNK, L"击沉 (S)");
     g_btn_clear = make_button(hwnd, ID_CLEAR, L"未确认");
     g_btn_undo = make_button(hwnd, ID_UNDO, L"撤销");
     g_btn_new = make_button(hwnd, ID_NEW, L"新对局");
     g_btn_help = make_button(hwnd, ID_HELP, L"说明");
     g_btn_recalc = make_button(hwnd, ID_RECALC, L"重算");
     g_btn_apply = make_button(hwnd, ID_APPLY_FLEET, L"应用舰队");
+    g_btn_opening = make_button(hwnd, ID_OPENING, L"推荐开局布阵");
+    g_btn_adopt = make_button(hwnd, ID_ADOPT, L"采用此布阵");
+    g_btn_save = make_button(hwnd, ID_SAVE, L"保存本局胜负");
 
     g_fleet_label = CreateWindowW(L"STATIC", L"舰队长度", WS_CHILD | WS_VISIBLE, 0, 0, 10, 10, hwnd, NULL,
                                   GetModuleHandleW(NULL), NULL);
@@ -1289,7 +1598,7 @@ static void create_controls(HWND hwnd) {
     SendMessageW(g_announce, BM_SETCHECK, BST_CHECKED, 0);
 
     g_note = CreateWindowW(L"STATIC",
-                           L"右键格子可标注。菜单保留“击沉”，因为概率计算需要击沉宣布。",
+                           L"右键格子可标注命中或未命中。击沉请把右侧舰标拖到棋盘上。",
                            WS_CHILD, 0, 0, 10, 10, hwnd, NULL, GetModuleHandleW(NULL), NULL);
     SendMessageW(g_note, WM_SETFONT, (WPARAM)g_font_small, TRUE);
 
@@ -1297,7 +1606,7 @@ static void create_controls(HWND hwnd) {
     SendMessageW(g_status, WM_SETFONT, (WPARAM)g_font, TRUE);
     g_help = CreateWindowW(
         L"STATIC",
-        L"右键格子打开菜单：命中、未命中、未确认、击沉。每次标注后自动重算概率和推荐。"
+        L"右键格子打开菜单：命中、未命中、未确认。击沉时把右侧舰标拖到棋盘。每次标注后自动重算。"
         L"格子数字是命中概率。红色越饱和越建议下一步。窗口可缩放或最大化；放不下时会出现滚动条。",
         WS_CHILD, 0, 0, 10, 10, hwnd, NULL, GetModuleHandleW(NULL), NULL);
     SendMessageW(g_help, WM_SETFONT, (WPARAM)g_font_small, TRUE);
@@ -1371,12 +1680,12 @@ static void show_cell_menu(HWND hwnd, int cell, int screen_x, int screen_y) {
         registered = 1;
     }
 
-    const wchar_t *labels[] = {L"命中", L"未命中", L"未确认", L"击沉（概率计算需要击沉宣布）"};
-    const int ids[] = {IDM_HIT, IDM_MISS, IDM_UNKNOWN, IDM_SUNK};
+    const wchar_t *labels[] = {L"命中", L"未命中", L"未确认"};
+    const int ids[] = {IDM_HIT, IDM_MISS, IDM_UNKNOWN};
     int width = 240;
     HDC measure = GetDC(hwnd);
     HGDIOBJ old_font = SelectObject(measure, g_font ? g_font : GetStockObject(DEFAULT_GUI_FONT));
-    for (int i = 0; i < 4; i++) {
+    for (int i = 0; i < 3; i++) {
         SIZE sz;
         if (GetTextExtentPoint32W(measure, labels[i], (int)wcslen(labels[i]), &sz) && sz.cx + 48 > width) {
             width = sz.cx + 48;
@@ -1385,7 +1694,7 @@ static void show_cell_menu(HWND hwnd, int cell, int screen_x, int screen_y) {
     SelectObject(measure, old_font);
     ReleaseDC(hwnd, measure);
     int row_h = scale_px(34);
-    int height = scale_px(12) + row_h * 4;
+    int height = scale_px(12) + row_h * 3;
     RECT work;
     SystemParametersInfoW(SPI_GETWORKAREA, 0, &work, 0);
     if (screen_x + width > work.right - 4) {
@@ -1403,7 +1712,7 @@ static void show_cell_menu(HWND hwnd, int cell, int screen_x, int screen_y) {
     g_popup = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_TOPMOST, L"BattleshipMarkPopup", L"",
                               WS_POPUP | WS_BORDER, screen_x, screen_y, width, height, hwnd, NULL,
                               GetModuleHandleW(NULL), NULL);
-    for (int i = 0; i < 4; i++) {
+    for (int i = 0; i < 3; i++) {
         HWND btn = CreateWindowW(L"BUTTON", labels[i], WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON | BS_LEFT, scale_px(6),
                                  scale_px(6) + i * row_h, width - scale_px(14), scale_px(30), g_popup,
                                  (HMENU)(INT_PTR)ids[i], GetModuleHandleW(NULL), NULL);
@@ -1460,7 +1769,12 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
         layout_controls(hwnd);
         return 0;
     case WM_SIZE:
+    case WM_WINDOWPOSCHANGED:
+    case WM_EXITSIZEMOVE:
         layout_controls(hwnd);
+        if (msg != WM_SIZE) {
+            break;
+        }
         return 0;
     case WM_GETMINMAXINFO: {
         MINMAXINFO *mmi = (MINMAXINFO *)lParam;
@@ -1509,20 +1823,104 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
         return 0;
     }
     case WM_LBUTTONDOWN: {
+        SetFocus(hwnd);
         int click_y = GET_Y_LPARAM(lParam);
         RECT client_rc;
         GetClientRect(hwnd, &client_rc);
         if (g_footer_h > 0 && click_y >= client_rc.bottom - g_footer_h) {
             return 0;
         }
+        int cx = GET_X_LPARAM(lParam) + g_scroll_x;
+        int cy = click_y + g_scroll_y;
+        int tray = -1;
+        for (int i = 0; i < g_cfg.n_ships; i++) {
+            if (!g_icon[i].placed && cx >= g_tray_rc[i].left && cx < g_tray_rc[i].right + scale_px(120) &&
+                cy >= g_tray_rc[i].top && cy < g_tray_rc[i].bottom) {
+                tray = i;
+                break;
+            }
+        }
         int cell = hit_test_cell(GET_X_LPARAM(lParam), click_y);
+        if (tray >= 0) {
+            g_drag_ship = tray;
+            g_drag_from_board = 0;
+            g_drag_vertical = 0;
+            g_drag_x = cx;
+            g_drag_y = cy;
+            SetCapture(hwnd);
+            InvalidateRect(hwnd, NULL, FALSE);
+            return 0;
+        }
+        if (cell >= 0 && g_cover[cell] >= 0) {
+            g_drag_ship = g_cover[cell];
+            g_drag_from_board = 1;
+            g_drag_vertical = g_icon[g_drag_ship].vertical;
+            g_drag_x = cx;
+            g_drag_y = cy;
+            SetCapture(hwnd);
+            InvalidateRect(hwnd, NULL, FALSE);
+            return 0;
+        }
         if (cell >= 0) {
             g_sel = cell;
             InvalidateRect(hwnd, NULL, FALSE);
         }
         return 0;
     }
+    case WM_MOUSEMOVE:
+        if (g_drag_ship >= 0) {
+            g_drag_x = GET_X_LPARAM(lParam) + g_scroll_x;
+            g_drag_y = GET_Y_LPARAM(lParam) + g_scroll_y;
+            InvalidateRect(hwnd, NULL, FALSE);
+        }
+        return 0;
+    case WM_RBUTTONDOWN:
+        if (g_drag_ship >= 0 && !g_drag_from_board) {
+            g_drag_vertical = !g_drag_vertical;
+            InvalidateRect(hwnd, NULL, FALSE);
+            return 0;
+        }
+        break;
+    case WM_LBUTTONUP:
+        if (g_drag_ship >= 0) {
+            int ship = g_drag_ship;
+            int from_board = g_drag_from_board;
+            int vertical = g_drag_vertical;
+            g_drag_ship = -1;
+            ReleaseCapture();
+            int cell = hit_test_cell(GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam));
+            if (from_board) {
+                int cx = GET_X_LPARAM(lParam) + g_scroll_x;
+                int over_tray = cell < 0 && cx >= g_layout.side_x;
+                if (over_tray || (GET_X_LPARAM(lParam) + g_scroll_x >= g_layout.side_x && cell < 0)) {
+                    push_undo();
+                    return_icon_to_tray(ship);
+                    analyze_now();
+                } else if (cell >= 0) {
+                    show_app_dialog(hwnd, L"舰标不能改放", L"已放下的舰标不能直接改到别的格子。请先拖回右侧，再重新放下。", 0);
+                }
+            } else if (cell >= 0) {
+                int row = cell / 10;
+                int col = cell % 10;
+                int len = g_cfg.lengths[ship];
+                if (!vertical && col + len > 10) {
+                    col = 10 - len;
+                }
+                if (vertical && row + len > 10) {
+                    row = 10 - len;
+                }
+                InvalidateRect(hwnd, NULL, FALSE);
+                UpdateWindow(hwnd);
+                try_place_icon(hwnd, ship, row, col, vertical);
+            }
+            InvalidateRect(hwnd, NULL, FALSE);
+            return 0;
+        }
+        return 0;
     case WM_CONTEXTMENU: {
+        if (g_drag_ship >= 0) {
+            return 0;
+        }
         if ((HWND)wParam == hwnd) {
             POINT pt = {GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
             POINT client = pt;
@@ -1533,6 +1931,10 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
                 return 0;
             }
             int cell = hit_test_cell(client.x, client.y);
+            if (cell >= 0 && g_cover[cell] >= 0) {
+                show_app_dialog(hwnd, L"格子已锁定", L"这格被已击沉的舰标盖住，不能改标注。把该舰标拖回右侧即可恢复原来的状态。", 0);
+                return 0;
+            }
             if (cell < 0) {
                 cell = g_sel;
                 RECT box;
@@ -1553,6 +1955,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
         handle_scroll(hwnd, SB_VERT, wParam);
         return 0;
     case WM_MOUSEWHEEL: {
+        SetFocus(hwnd);
         int delta = GET_WHEEL_DELTA_WPARAM(wParam);
         g_scroll_y -= (delta / WHEEL_DELTA) * 48;
         layout_controls(hwnd);
@@ -1566,25 +1969,24 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
             paint_cell(hwnd, g_menu_cell >= 0 ? g_menu_cell : g_sel, BS_MISS);
         } else if (id == IDM_UNKNOWN) {
             paint_cell(hwnd, g_menu_cell >= 0 ? g_menu_cell : g_sel, BS_UNKNOWN);
-        } else if (id == IDM_SUNK) {
-            paint_cell(hwnd, g_menu_cell >= 0 ? g_menu_cell : g_sel, BS_SUNK);
         } else if (id == ID_MISS) {
             paint_cell(hwnd, g_sel, BS_MISS);
         } else if (id == ID_HIT) {
             paint_cell(hwnd, g_sel, BS_HIT);
-        } else if (id == ID_SUNK) {
-            paint_cell(hwnd, g_sel, BS_SUNK);
         } else if (id == ID_CLEAR) {
             paint_cell(hwnd, g_sel, BS_UNKNOWN);
         } else if (id == ID_UNDO) {
             if (g_undo_n > 0) {
-                g_board = g_undo[--g_undo_n].board;
+                restore_snapshot(&g_undo[--g_undo_n]);
                 analyze_now();
                 InvalidateRect(hwnd, NULL, FALSE);
             }
         } else if (id == ID_NEW) {
             push_undo();
             bs_clear_board(&g_board);
+            reset_icons();
+            g_own_ready = 0;
+            g_opening_ready = 0;
             analyze_now();
             InvalidateRect(hwnd, NULL, FALSE);
         } else if (id == ID_HELP) {
@@ -1594,10 +1996,35 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
         } else if (id == ID_RECALC) {
             analyze_now();
             InvalidateRect(hwnd, NULL, FALSE);
+        } else if (id == ID_OPENING) {
+            recommend_opening(hwnd);
+        } else if (id == ID_ADOPT) {
+            adopt_opening(hwnd);
+        } else if (id == ID_SAVE) {
+            save_finished_game(hwnd);
         }
         return 0;
     }
     case WM_KEYDOWN: {
+        if (wParam == VK_NEXT || wParam == VK_PRIOR || wParam == VK_HOME || wParam == VK_END) {
+            int view_h = view_bottom_px();
+            int max_y = g_layout.content_h - view_h;
+            if (max_y < 0) {
+                max_y = 0;
+            }
+            int pos = g_scroll_y;
+            if (wParam == VK_NEXT) {
+                pos += view_h > 48 ? view_h - 48 : 48;
+            } else if (wParam == VK_PRIOR) {
+                pos -= view_h > 48 ? view_h - 48 : 48;
+            } else if (wParam == VK_HOME) {
+                pos = 0;
+            } else {
+                pos = max_y;
+            }
+            scroll_to(hwnd, SB_VERT, pos);
+            return 0;
+        }
         int r = g_sel / 10, c = g_sel % 10;
         if (wParam == VK_LEFT && c > 0) {
             g_sel--;
@@ -1611,8 +2038,6 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
             paint_cell(hwnd, g_sel, BS_MISS);
         } else if (wParam == 'H' || wParam == '2') {
             paint_cell(hwnd, g_sel, BS_HIT);
-        } else if (wParam == 'S' || wParam == '3') {
-            paint_cell(hwnd, g_sel, BS_SUNK);
         } else if (wParam == VK_DELETE || wParam == '0' || wParam == VK_BACK) {
             paint_cell(hwnd, g_sel, BS_UNKNOWN);
         } else if (wParam == 'Z' && (GetKeyState(VK_CONTROL) & 0x8000)) {
@@ -1631,6 +2056,10 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
         InvalidateRect(hwnd, NULL, FALSE);
         return 0;
     }
+#ifdef ADVISOR_HOLD_OPEN
+    case WM_CLOSE:
+        return 0;
+#endif
     case WM_DESTROY:
         close_popup();
         if (g_font_cell) {
@@ -1653,6 +2082,8 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE prev, PWSTR cmd, int show) {
     g_cfg.time_budget_ms = 350;
     g_cfg.sample_count = 28000;
     bs_clear_board(&g_board);
+    reset_icons();
+    load_database();
 
     g_font = CreateFontW(-18, 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0,
                          L"Microsoft YaHei");
@@ -1680,8 +2111,8 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE prev, PWSTR cmd, int show) {
     if (win_w > 1280) {
         win_w = 1280;
     }
-    if (win_h > 860) {
-        win_h = 860;
+    if (win_h > 980) {
+        win_h = 980;
     }
     if (win_w < 900) {
         win_w = work_w > 40 ? work_w - 20 : 900;

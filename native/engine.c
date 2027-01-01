@@ -136,6 +136,35 @@ void bs_clear_board(BsBoard *board) {
     }
 }
 
+int bs_ship_cells(int row, int col, int len, int vertical, int *cells) {
+    if (!cells || len < 1 || len > 6 || row < 0 || col < 0 || row >= BS_SIZE || col >= BS_SIZE) {
+        return 0;
+    }
+    for (int k = 0; k < len; k++) {
+        int rr = vertical ? row + k : row;
+        int cc = vertical ? col : col + k;
+        if (rr < 0 || rr >= BS_SIZE || cc < 0 || cc >= BS_SIZE) {
+            return 0;
+        }
+        cells[k] = rr * BS_SIZE + cc;
+    }
+    return len;
+}
+
+int bs_cells_overlap(const int *a, int na, const int *b, int nb) {
+    if (!a || !b || na <= 0 || nb <= 0) {
+        return 0;
+    }
+    for (int i = 0; i < na; i++) {
+        for (int j = 0; j < nb; j++) {
+            if (a[i] == b[j]) {
+                return 1;
+            }
+        }
+    }
+    return 0;
+}
+
 const char *bs_coord_name(int cell, char *buf, int buflen) {
     if (cell < 0 || cell >= BS_CELLS || buflen < 4) {
         if (buflen > 0) {

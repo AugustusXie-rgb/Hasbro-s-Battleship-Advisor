@@ -57,6 +57,10 @@ BS_API void bs_clear_board(BsBoard *board);
 BS_API int bs_analyze(const BsConfig *cfg, const BsBoard *board, BsResult *out);
 BS_API const char *bs_coord_name(int cell, char *buf, int buflen);
 
+/* Straight ship cells. Returns length, or 0 if the ship would leave the board. */
+BS_API int bs_ship_cells(int row, int col, int len, int vertical, int *cells);
+BS_API int bs_cells_overlap(const int *a, int na, const int *b, int nb);
+
 #ifdef __cplusplus
 }
 #endif
