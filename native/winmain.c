@@ -119,6 +119,7 @@ static int g_undo_n;
 static int g_sel = 0;
 static int g_scroll_x;
 static int g_scroll_y;
+static int g_scroll_dir;
 static int g_menu_cell = -1;
 static int g_laying_out;
 static int g_footer_h;
@@ -822,6 +823,9 @@ static int side_controls_height(HWND hwnd, int side_w, int note_h) {
     return controls > minimum ? controls : minimum;
 }
 
+static int board_row_top(int row);
+static void pad_scroll_to_full_rows(int client_h);
+
 static void compute_layout(HWND hwnd) {
     RECT rc;
     GetClientRect(hwnd, &rc);
@@ -1061,6 +1065,19 @@ static void compute_layout(HWND hwnd) {
     g_layout.content_w = client_w;
     g_layout.content_h = g_layout.help_y + help_h + bottom_pad;
     g_footer_h = 0;
+    if (g_layout.board_x < g_label_w) {
+        g_layout.board_x = g_label_w;
+    }
+    if (g_layout.board_x + g_layout.cell * BS_SIZE > client_w && g_layout.cell > 18) {
+        int fit = (client_w - g_layout.board_x) / BS_SIZE;
+        if (fit < 18) {
+            fit = 18;
+        }
+        if (fit < g_layout.cell) {
+            g_layout.cell = fit;
+            g_tray_cell = fit;
+        }
+    }
 
     if (g_layout.content_h <= client_h) {
         int extra = client_h - g_layout.content_h;
@@ -1075,6 +1092,72 @@ static void compute_layout(HWND hwnd) {
             g_layout.help_y = g_layout.status_y + status_h + scale_px(4);
             g_layout.content_h = block_bottom + scale_px(12);
         }
+    }
+    pad_scroll_to_full_rows(client_h);
+}
+
+static int board_row_top(int row) {
+    return g_layout.board_y + row * g_layout.cell;
+}
+
+static int aligned_scroll_y(int pos, int max_y) {
+    int cell = g_layout.cell;
+    if (cell < 1 || max_y <= 0) {
+        return pos;
+    }
+    int header_top = g_layout.board_y - g_label_h;
+    int board_bottom = g_layout.board_y + BS_SIZE * cell;
+    if (pos > header_top && pos < g_layout.board_y) {
+        if (g_scroll_dir < 0) {
+            return header_top < 0 ? 0 : header_top;
+        }
+        if (g_layout.board_y <= max_y) {
+            return g_layout.board_y;
+        }
+        return header_top < 0 ? 0 : header_top;
+    }
+    if (pos > g_layout.board_y && pos < board_bottom) {
+        int rel = pos - g_layout.board_y;
+        int row = rel / cell;
+        int rem = pos - board_row_top(row);
+        if (rem != 0) {
+            int prev = board_row_top(row);
+            int next = board_row_top(row + 1);
+            if (g_scroll_dir < 0) {
+                return prev < 0 ? 0 : prev;
+            }
+            if (g_scroll_dir > 0 || rem * 2 >= cell) {
+                if (next <= max_y) {
+                    return next;
+                }
+            }
+            return prev < 0 ? 0 : prev;
+        }
+    }
+    return pos;
+}
+
+static void pad_scroll_to_full_rows(int client_h) {
+    int cell = g_layout.cell;
+    int view_h = client_h - g_footer_h;
+    if (cell < 1 || view_h < 1 || g_layout.content_h <= view_h) {
+        return;
+    }
+    int max_y = g_layout.content_h - view_h;
+    int header_top = g_layout.board_y - g_label_h;
+    int board_bottom = g_layout.board_y + BS_SIZE * cell;
+    int target = max_y;
+    if (max_y > header_top && max_y < g_layout.board_y) {
+        target = g_layout.board_y;
+    } else if (max_y > g_layout.board_y && max_y < board_bottom) {
+        int rel = max_y - g_layout.board_y;
+        int rem = rel % cell;
+        if (rem != 0) {
+            target = max_y + (cell - rem);
+        }
+    }
+    if (target > max_y) {
+        g_layout.content_h += target - max_y;
     }
 }
 
@@ -1095,7 +1178,13 @@ static void update_scrollbars(HWND hwnd) {
     if (max_y < 0) {
         max_y = 0;
     }
-    g_scroll_x = clamp_int(g_scroll_x, 0, max_x);
+    if (max_x == 0) {
+        g_scroll_x = 0;
+    } else {
+        g_scroll_x = clamp_int(g_scroll_x, 0, max_x);
+    }
+    g_scroll_y = clamp_int(g_scroll_y, 0, max_y);
+    g_scroll_y = aligned_scroll_y(g_scroll_y, max_y);
     g_scroll_y = clamp_int(g_scroll_y, 0, max_y);
 
     SCROLLINFO si;
@@ -1344,7 +1433,8 @@ static void draw_board(HDC hdc) {
         swprintf(lab, 4, L"%d", c + 1);
         RECT box = {g_layout.board_x + c * cell, g_layout.board_y - g_label_h, g_layout.board_x + (c + 1) * cell,
                     g_layout.board_y};
-        if (intersects_view(box.left, box.top, box.right - box.left, box.bottom - box.top)) {
+        if (g_layout.board_y - g_label_h >= g_scroll_y && g_layout.board_y <= g_scroll_y + view_bottom_px() &&
+            intersects_view(box.left, box.top, box.right - box.left, box.bottom - box.top)) {
             DrawTextW(hdc, lab, -1, &box, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
         }
     }
@@ -1352,12 +1442,16 @@ static void draw_board(HDC hdc) {
         wchar_t lab[2] = {(wchar_t)(L'A' + r), 0};
         RECT box = {g_layout.board_x - g_label_w, g_layout.board_y + r * cell, g_layout.board_x - scale_px(2),
                     g_layout.board_y + (r + 1) * cell};
-        if (intersects_view(box.left, box.top, box.right - box.left, box.bottom - box.top)) {
+        if (board_row_top(r) >= g_scroll_y && board_row_top(r) + cell <= g_scroll_y + view_bottom_px() &&
+            intersects_view(box.left, box.top, box.right - box.left, box.bottom - box.top)) {
             DrawTextW(hdc, lab, -1, &box, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
         }
     }
 
     for (int r = 0; r < 10; r++) {
+        if (board_row_top(r) < g_scroll_y || board_row_top(r) + cell > g_scroll_y + view_bottom_px()) {
+            continue;
+        }
         for (int c = 0; c < 10; c++) {
             int i = cell_at(r, c);
             RECT box = {g_layout.board_x + c * cell, g_layout.board_y + r * cell,
@@ -2307,6 +2401,7 @@ static void scroll_to(HWND hwnd, int bar, int pos) {
     if (bar == SB_HORZ) {
         g_scroll_x = pos;
     } else {
+        g_scroll_dir = pos < g_scroll_y ? -1 : (pos > g_scroll_y ? 1 : 0);
         g_scroll_y = pos;
     }
     layout_controls(hwnd);
@@ -2560,7 +2655,9 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
     case WM_MOUSEWHEEL: {
         SetFocus(hwnd);
         int delta = GET_WHEEL_DELTA_WPARAM(wParam);
-        g_scroll_y -= (delta / WHEEL_DELTA) * 48;
+        int step = (delta / WHEEL_DELTA) * 48;
+        g_scroll_dir = step > 0 ? -1 : (step < 0 ? 1 : 0);
+        g_scroll_y -= step;
         layout_controls(hwnd);
         return 0;
     }
