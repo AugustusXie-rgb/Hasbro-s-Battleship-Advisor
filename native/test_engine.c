@@ -137,7 +137,7 @@ int main(void) {
     BsOpeningPick pick;
     expect(bs_recommend_opening(&open_cfg, &db, 7u, &pick), "empty database still recommends an opening layout");
     expect(pick.db_games == 0 && !pick.used_history, "empty database uses the prior, not a measured win rate");
-    expect(pick.prior_played > 0, "empty database prior actually ran simulated games");
+    expect(pick.prior_played == 16 && pick.prior_sims == 16, "empty database prior reports the small simulation count");
     expect(bs_layout_legal(&open_cfg, &pick.layout), "recommended opening layout is legal");
 
     BsGameRecord rec;
