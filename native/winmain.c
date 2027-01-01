@@ -1378,27 +1378,58 @@ static void draw_side(HDC hdc) {
         icon_h = scale_px(16);
     }
     int seg = scale_px(16);
+    /* Keep every tray icon, including the length-5 carrier, inside the panel
+       with a visible left edge. The small stacked window starts the side panel
+       at the content margin, so the icons sit a little further in than the text. */
+    int tray_inset = scale_px(12);
+    int tray_x = x + tray_inset;
+    int tray_right_limit = x + g_side_w - scale_px(8);
+    if (tray_right_limit < tray_x + scale_px(24)) {
+        tray_right_limit = tray_x + scale_px(24);
+    }
     for (int i = 0; i < g_cfg.n_ships; i++) {
         int len = g_cfg.lengths[i];
         int placed = g_icon[i].placed;
-        g_tray_rc[i].left = x;
+        int icon_w = len * seg + scale_px(4);
+        g_tray_rc[i].left = tray_x;
         g_tray_rc[i].top = y;
-        g_tray_rc[i].right = x + len * seg + scale_px(4);
-        if (g_tray_rc[i].right > x + text_w) {
-            g_tray_rc[i].right = x + text_w;
+        g_tray_rc[i].right = tray_x + icon_w;
+        if (g_tray_rc[i].right > tray_right_limit) {
+            g_tray_rc[i].right = tray_right_limit;
         }
         g_tray_rc[i].bottom = y + icon_h;
-        COLORREF fill = placed ? RGB(176, 176, 176) : RGB(46, 92, 138);
-        HBRUSH br = CreateSolidBrush(fill);
         RECT bar = g_tray_rc[i];
         if (fully_in_view(bar.left, bar.top, bar.right - bar.left, bar.bottom - bar.top)) {
+            COLORREF fill = placed ? RGB(176, 176, 176) : RGB(46, 92, 138);
+            COLORREF edge = placed ? RGB(96, 96, 96) : RGB(18, 42, 70);
+            HBRUSH br = CreateSolidBrush(fill);
             FillRect(hdc, &bar, br);
+            DeleteObject(br);
+            HPEN pen = CreatePen(PS_SOLID, 1, edge);
+            HPEN old = SelectObject(hdc, pen);
+            SelectObject(hdc, GetStockObject(NULL_BRUSH));
+            Rectangle(hdc, bar.left, bar.top, bar.right, bar.bottom);
+            for (int s = 1; s < len; s++) {
+                int sx = bar.left + scale_px(2) + s * seg;
+                if (sx > bar.left + 1 && sx < bar.right - 2) {
+                    MoveToEx(hdc, sx, bar.top + scale_px(3), NULL);
+                    LineTo(hdc, sx, bar.bottom - scale_px(3));
+                }
+            }
+            SelectObject(hdc, old);
+            DeleteObject(pen);
         }
-        DeleteObject(br);
         const wchar_t *name = i < 5 ? SHIP_NAMES[i] : L"自定义舰";
         SetTextColor(hdc, placed ? RGB(120, 120, 120) : RGB(30, 30, 30));
         int name_x = bar.right + scale_px(8);
-        if (fully_in_view(name_x, y, text_w - (name_x - x), icon_h)) {
+        int name_w = measure_text_w(g_hwnd, g_font, name);
+        if (name_x + name_w > tray_right_limit) {
+            name_x = tray_right_limit - name_w;
+        }
+        if (name_x < bar.right + scale_px(4)) {
+            name_x = bar.right + scale_px(4);
+        }
+        if (fully_in_view(name_x, y, name_w, icon_h)) {
             TextOutW(hdc, name_x, y + scale_px(2), name, (int)wcslen(name));
         }
         y += side_tray_h();
