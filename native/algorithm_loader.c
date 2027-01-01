@@ -59,6 +59,12 @@ int bs_cells_overlap(const int *a, int na, const int *b, int nb) {
     return fn ? fn(a, na, b, nb) : 0;
 }
 
+int bs_layout_legal(const BsConfig *cfg, const BsLayout *layout) {
+    int (*fn)(const BsConfig *, const BsLayout *) =
+        (int (*)(const BsConfig *, const BsLayout *))need_proc("bs_layout_legal");
+    return fn ? fn(cfg, layout) : 0;
+}
+
 void bs_layout_occupancy(const BsLayout *layout, unsigned char *occ) {
     void (*fn)(const BsLayout *, unsigned char *) =
         (void (*)(const BsLayout *, unsigned char *))need_proc("bs_layout_occupancy");

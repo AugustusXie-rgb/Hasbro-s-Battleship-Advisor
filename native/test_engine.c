@@ -138,8 +138,93 @@ int main(void) {
     BsOpeningPick pick;
     expect(bs_recommend_opening(&open_cfg, &db, 7u, &pick), "empty database still recommends an opening layout");
     expect(pick.db_games == 0 && !pick.used_history, "empty database uses the prior, not a measured win rate");
-    expect(pick.prior_played == 16 && pick.prior_sims == 16, "empty database prior reports the small simulation count");
+    expect(pick.prior_played == 48 && pick.prior_sims == 48, "empty database prior reports the small simulation count");
     expect(bs_layout_legal(&open_cfg, &pick.layout), "recommended opening layout is legal");
+    BsLayout packed;
+    memset(&packed, 0, sizeof(packed));
+    packed.n_ships = 5;
+    for (int s = 0; s < 5; s++) {
+        packed.lengths[s] = open_cfg.lengths[s];
+        packed.row[s] = s;
+        packed.col[s] = 0;
+        packed.vertical[s] = 0;
+    }
+    expect(bs_layout_legal(&open_cfg, &packed), "adjacent opening layout stays legal under official rules");
+    int packed_touch = 0;
+    int pick_touch = 0;
+    unsigned char packed_owner[BS_CELLS];
+    unsigned char pick_owner[BS_CELLS];
+    memset(packed_owner, 0xff, sizeof(packed_owner));
+    memset(pick_owner, 0xff, sizeof(pick_owner));
+    for (int s = 0; s < 5; s++) {
+        int cells[6];
+        int n = bs_ship_cells(packed.row[s], packed.col[s], packed.lengths[s], packed.vertical[s], cells);
+        for (int k = 0; k < n; k++) {
+            packed_owner[cells[k]] = (unsigned char)s;
+        }
+        n = bs_ship_cells(pick.layout.row[s], pick.layout.col[s], pick.layout.lengths[s], pick.layout.vertical[s], cells);
+        for (int k = 0; k < n; k++) {
+            pick_owner[cells[k]] = (unsigned char)s;
+        }
+    }
+    for (int r = 0; r < BS_SIZE; r++) {
+        for (int c = 0; c < BS_SIZE; c++) {
+            int i = r * BS_SIZE + c;
+            if (c + 1 < BS_SIZE && packed_owner[i] != 0xff && packed_owner[i + 1] != 0xff &&
+                packed_owner[i] != packed_owner[i + 1]) {
+                packed_touch++;
+            }
+            if (r + 1 < BS_SIZE && packed_owner[i] != 0xff && packed_owner[i + BS_SIZE] != 0xff &&
+                packed_owner[i] != packed_owner[i + BS_SIZE]) {
+                packed_touch++;
+            }
+            if (c + 1 < BS_SIZE && pick_owner[i] != 0xff && pick_owner[i + 1] != 0xff && pick_owner[i] != pick_owner[i + 1]) {
+                pick_touch++;
+            }
+            if (r + 1 < BS_SIZE && pick_owner[i] != 0xff && pick_owner[i + BS_SIZE] != 0xff &&
+                pick_owner[i] != pick_owner[i + BS_SIZE]) {
+                pick_touch++;
+            }
+        }
+    }
+    expect(packed_touch > 0, "packed adjacent layout has touching ships");
+    expect(pick_touch < packed_touch, "recommended opening layout touches less than a packed adjacent layout");
+    expect(pick_touch == 0, "recommended opening layout keeps own ships from sharing an edge");
+    int separated = 0;
+    for (int seed = 1; seed <= 24; seed++) {
+        BsOpeningPick spaced_pick;
+        if (!bs_recommend_opening(&open_cfg, &db, (unsigned)seed * 31u, &spaced_pick)) {
+            continue;
+        }
+        int spaced_touch = 0;
+        unsigned char spaced_owner[BS_CELLS];
+        memset(spaced_owner, 0xff, sizeof(spaced_owner));
+        for (int s = 0; s < 5; s++) {
+            int cells[6];
+            int n = bs_ship_cells(spaced_pick.layout.row[s], spaced_pick.layout.col[s], spaced_pick.layout.lengths[s],
+                                  spaced_pick.layout.vertical[s], cells);
+            for (int k = 0; k < n; k++) {
+                spaced_owner[cells[k]] = (unsigned char)s;
+            }
+        }
+        for (int r = 0; r < BS_SIZE; r++) {
+            for (int c = 0; c < BS_SIZE; c++) {
+                int i = r * BS_SIZE + c;
+                if (c + 1 < BS_SIZE && spaced_owner[i] != 0xff && spaced_owner[i + 1] != 0xff &&
+                    spaced_owner[i] != spaced_owner[i + 1]) {
+                    spaced_touch++;
+                }
+                if (r + 1 < BS_SIZE && spaced_owner[i] != 0xff && spaced_owner[i + BS_SIZE] != 0xff &&
+                    spaced_owner[i] != spaced_owner[i + BS_SIZE]) {
+                    spaced_touch++;
+                }
+            }
+        }
+        if (spaced_touch == 0 && bs_layout_legal(&open_cfg, &spaced_pick.layout)) {
+            separated++;
+        }
+    }
+    expect(separated >= 22, "most opening recommendations keep ships from sharing an edge");
 
     BsGameRecord rec;
     memset(&rec, 0, sizeof(rec));

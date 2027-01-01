@@ -756,6 +756,93 @@ static int random_layout(const BsConfig *cfg, BsLayout *layout) {
     return bs_layout_legal(cfg, layout);
 }
 
+static int placement_touches(const unsigned char *occ, const int *cells, int n) {
+    for (int k = 0; k < n; k++) {
+        int r = cells[k] / BS_SIZE;
+        int c = cells[k] % BS_SIZE;
+        for (int dr = -1; dr <= 1; dr++) {
+            for (int dc = -1; dc <= 1; dc++) {
+                int rr = r + dr;
+                int cc = c + dc;
+                if (rr < 0 || rr >= BS_SIZE || cc < 0 || cc >= BS_SIZE) {
+                    continue;
+                }
+                int nb = rr * BS_SIZE + cc;
+                int mine = 0;
+                for (int t = 0; t < n; t++) {
+                    if (cells[t] == nb) {
+                        mine = 1;
+                    }
+                }
+                if (!mine && occ[nb]) {
+                    return 1;
+                }
+            }
+        }
+    }
+    return 0;
+}
+
+static int layout_touch_edges(const BsLayout *layout);
+
+/* Prefer separated ships. Touching stays legal and is used only if spacing fails. */
+static int place_spaced_once(const BsConfig *cfg, BsLayout *layout, int allow_touch) {
+    memset(layout, 0, sizeof(*layout));
+    layout->n_ships = cfg->n_ships;
+    for (int s = 0; s < cfg->n_ships; s++) {
+        layout->lengths[s] = cfg->lengths[s];
+        int placed = 0;
+        for (int attempt = 0; attempt < 500 && !placed; attempt++) {
+            layout->vertical[s] = (int)(adv_next() & 1u);
+            layout->row[s] = (int)(adv_next() % BS_SIZE);
+            layout->col[s] = (int)(adv_next() % BS_SIZE);
+            int cells[6];
+            int n = bs_ship_cells(layout->row[s], layout->col[s], layout->lengths[s], layout->vertical[s], cells);
+            if (n != layout->lengths[s]) {
+                continue;
+            }
+            unsigned char occ[BS_CELLS];
+            memset(occ, 0, sizeof(occ));
+            int overlap = 0;
+            for (int p = 0; p < s; p++) {
+                int prev[6];
+                int pn = bs_ship_cells(layout->row[p], layout->col[p], layout->lengths[p], layout->vertical[p], prev);
+                for (int k = 0; k < pn; k++) {
+                    occ[prev[k]] = 1;
+                }
+            }
+            for (int k = 0; k < n; k++) {
+                if (occ[cells[k]]) {
+                    overlap = 1;
+                }
+            }
+            if (overlap) {
+                continue;
+            }
+            if (placement_touches(occ, cells, n) && (!allow_touch || attempt < 420)) {
+                continue;
+            }
+            placed = 1;
+        }
+        if (!placed) {
+            return 0;
+        }
+    }
+    return bs_layout_legal(cfg, layout);
+}
+
+static int spaced_layout(const BsConfig *cfg, BsLayout *layout) {
+    for (int round = 0; round < 10; round++) {
+        if (place_spaced_once(cfg, layout, 0) && layout_touch_edges(layout) == 0) {
+            return 1;
+        }
+    }
+    if (!cfg->ships_may_touch) {
+        return 0;
+    }
+    return place_spaced_once(cfg, layout, 1);
+}
+
 static int complete_partial_enemy(const BsConfig *cfg, const BsGameRecord *rec, unsigned char *occ_out) {
     BsConfig local = *cfg;
     if (rec->n_ships > 0) {
@@ -849,7 +936,8 @@ static const double OPEN_PRIOR[BS_CELLS] = {
     0.184, 0.184, 0.178, 0.166, 0.143, 0.115, 0.080, 0.115, 0.143, 0.159, 0.167, 0.167, 0.159, 0.143,
     0.115, 0.080};
 
-static int shots_to_clear(const unsigned char *occ) {
+/* Turns needed to clear a board when a hit lets the same player shoot again. */
+static int turns_to_clear(const unsigned char *occ) {
     unsigned char shot[BS_CELLS];
     unsigned char hit[BS_CELLS];
     memset(shot, 0, sizeof(shot));
@@ -859,7 +947,13 @@ static int shots_to_clear(const unsigned char *occ) {
         left += occ[i] ? 1 : 0;
     }
     int shots = 0;
+    int turns = 0;
+    int in_turn = 0;
     while (left > 0 && shots < BS_CELLS) {
+        if (!in_turn) {
+            turns++;
+            in_turn = 1;
+        }
         int pick = -1;
         for (int i = 0; i < BS_CELLS && pick < 0; i++) {
             if (!hit[i]) {
@@ -899,15 +993,47 @@ static int shots_to_clear(const unsigned char *occ) {
         if (occ[pick]) {
             hit[pick] = 1;
             left--;
+        } else {
+            in_turn = 0;
         }
     }
-    return shots;
+    return turns;
+}
+
+static int layout_touch_edges(const BsLayout *layout) {
+    int owner[BS_CELLS];
+    for (int i = 0; i < BS_CELLS; i++) {
+        owner[i] = -1;
+    }
+    for (int s = 0; s < layout->n_ships; s++) {
+        int cells[6];
+        int n = bs_ship_cells(layout->row[s], layout->col[s], layout->lengths[s], layout->vertical[s], cells);
+        for (int k = 0; k < n; k++) {
+            owner[cells[k]] = s;
+        }
+    }
+    int edges = 0;
+    for (int r = 0; r < BS_SIZE; r++) {
+        for (int c = 0; c < BS_SIZE; c++) {
+            int i = r * BS_SIZE + c;
+            if (owner[i] < 0) {
+                continue;
+            }
+            if (c + 1 < BS_SIZE && owner[i + 1] >= 0 && owner[i + 1] != owner[i]) {
+                edges++;
+            }
+            if (r + 1 < BS_SIZE && owner[i + BS_SIZE] >= 0 && owner[i + BS_SIZE] != owner[i]) {
+                edges++;
+            }
+        }
+    }
+    return edges;
 }
 
 static double simulate_prior(const BsConfig *cfg, const BsLayout *own, int sims, int *wins_out, int *played_out) {
     unsigned char own_occ[BS_CELLS];
     bs_layout_occupancy(own, own_occ);
-    int own_shots_needed = shots_to_clear(own_occ);
+    int own_turns_needed = turns_to_clear(own_occ);
     int wins = 0;
     int played = 0;
     for (int i = 0; i < sims; i++) {
@@ -917,8 +1043,8 @@ static double simulate_prior(const BsConfig *cfg, const BsLayout *own, int sims,
         }
         unsigned char enemy_occ[BS_CELLS];
         bs_layout_occupancy(&enemy, enemy_occ);
-        int enemy_shots_needed = shots_to_clear(enemy_occ);
-        if (enemy_shots_needed >= own_shots_needed) {
+        int enemy_turns_needed = turns_to_clear(enemy_occ);
+        if (enemy_turns_needed >= own_turns_needed) {
             wins++;
         }
         played++;
@@ -948,7 +1074,7 @@ static int history_enemy_games(const BsDatabase *db) {
 static double simulate_history(const BsConfig *cfg, const BsDatabase *db, const BsLayout *own, int sims, int *played_out) {
     unsigned char own_occ[BS_CELLS];
     bs_layout_occupancy(own, own_occ);
-    int own_shots_needed = shots_to_clear(own_occ);
+    int own_turns_needed = turns_to_clear(own_occ);
     int wins = 0;
     int played = 0;
     int pool[BS_DB_MAX];
@@ -964,8 +1090,8 @@ static double simulate_history(const BsConfig *cfg, const BsDatabase *db, const 
         if (!complete_partial_enemy(cfg, rec, enemy_occ)) {
             continue;
         }
-        int enemy_shots_needed = shots_to_clear(enemy_occ);
-        if (enemy_shots_needed >= own_shots_needed) {
+        int enemy_turns_needed = turns_to_clear(enemy_occ);
+        if (enemy_turns_needed >= own_turns_needed) {
             wins++;
         }
         played++;
@@ -1050,21 +1176,20 @@ int bs_recommend_opening(const BsConfig *cfg, const BsDatabase *db, unsigned see
     memset(out, 0, sizeof(*out));
     adv_rng = seed ? seed : 1u;
     out->db_games = db ? db->n : 0;
-    out->prior_sims = 16;
-    out->candidates = 18;
+    out->prior_sims = 48;
+    out->candidates = 24;
     out->enemy_records = history_enemy_games(db);
 
-    BsOpeningPick best[24];
-    int nbest = 0;
-    double best_rate = -1.0;
+    BsOpeningPick pool[24];
+    int edges[24];
     int generated = 0;
 
     for (int cand = 0; cand < out->candidates; cand++) {
         BsLayout layout;
-        if (!random_layout(cfg, &layout)) {
+        int made = spaced_layout(cfg, &layout);
+        if (!made && !random_layout(cfg, &layout)) {
             continue;
         }
-        generated++;
         int prior_wins = 0;
         int prior_played = 0;
         double prior = simulate_prior(cfg, &layout, out->prior_sims, &prior_wins, &prior_played);
@@ -1117,15 +1242,37 @@ int bs_recommend_opening(const BsConfig *cfg, const BsDatabase *db, unsigned see
         pick.similar_wins = similar_wins;
         pick.used_history = used_history;
         pick.enemy_records = out->enemy_records;
-        if (rate > best_rate + 1e-12) {
-            best_rate = rate;
-            best[0] = pick;
-            nbest = 1;
-        } else if (rate >= best_rate - 1e-12 && nbest < 24) {
-            best[nbest++] = pick;
-        }
+        pool[generated] = pick;
+        edges[generated] = layout_touch_edges(&layout);
+        generated++;
     }
     out->candidates = generated;
+    if (generated <= 0) {
+        return 0;
+    }
+
+    /* Keep high combo win-rate layouts, then prefer fewer shared edges.
+       Adjacent ships stay legal; this only changes which layout is recommended. */
+    double best_rate = pool[0].win_rate;
+    for (int i = 1; i < generated; i++) {
+        if (pool[i].win_rate > best_rate) {
+            best_rate = pool[i].win_rate;
+        }
+    }
+    double rate_floor = best_rate - (2.0 / (double)out->prior_sims);
+    int best_edges = 1000;
+    for (int i = 0; i < generated; i++) {
+        if (pool[i].win_rate + 1e-12 >= rate_floor && edges[i] < best_edges) {
+            best_edges = edges[i];
+        }
+    }
+    BsOpeningPick best[24];
+    int nbest = 0;
+    for (int i = 0; i < generated; i++) {
+        if (pool[i].win_rate + 1e-12 >= rate_floor && edges[i] == best_edges) {
+            best[nbest++] = pool[i];
+        }
+    }
     if (nbest <= 0) {
         return 0;
     }
