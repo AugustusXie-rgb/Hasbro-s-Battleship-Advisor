@@ -2284,7 +2284,8 @@ static void save_finished_game(HWND hwnd) {
     swprintf(msg, 900,
              L"已保存本局%ls。本地现有 %d 局。\n文件：\n%ls\n%ls\n已记录命中 %d 格、未命中 %d 格、击沉舰标 %d 艘。\n%ls",
              rec.win ? L"胜利" : L"失败", g_db.n, g_last_game_path,
-             rec.has_own ? L"已记录我方布阵，可用于以后的开局比较。" : L"本局没有采用开局布阵，因此这局不更新我方布阵胜负。",
+             rec.has_own ? L"已记录我方布阵，可用于以后的开局比较。"
+                         : L"本局没有采用开局布阵，所以没有保存我方布局。这一局的胜负不会用于以后比较我方布阵。",
              hits, misses, placed,
              rec.enemy_complete ? L"五艘敌舰都已放下，这是完整敌方布阵。"
                                 : L"敌方布阵还不完整，但已记录的位置会用于以后的射击推荐和开局比较。");
