@@ -136,6 +136,7 @@ static int g_font_px = 18;
 static int g_font_small_px = 15;
 static int g_font_title_px = 24;
 static int g_side_stretch;
+static int g_tray_cell;
 static ShipIcon g_icon[BS_MAX_SHIPS];
 static int g_cover[BS_CELLS];
 static RECT g_tray_rc[BS_MAX_SHIPS];
@@ -281,11 +282,39 @@ static int side_line_h(void) {
 }
 
 static int side_tray_h(void) {
-    int tray_h = scale_px(24);
+    int cell = g_tray_cell > 0 ? g_tray_cell : (g_layout.cell > 0 ? g_layout.cell : scale_px(26));
+    int tray_h = cell + scale_px(6);
     if (tray_h < side_line_h() + scale_px(2)) {
         tray_h = side_line_h() + scale_px(2);
     }
     return tray_h;
+}
+
+static int measure_text_w(HWND hwnd, HFONT font, const wchar_t *text);
+
+static int longest_ship_len(void) {
+    int longest = 1;
+    for (int i = 0; i < g_cfg.n_ships; i++) {
+        if (g_cfg.lengths[i] > longest) {
+            longest = g_cfg.lengths[i];
+        }
+    }
+    return longest;
+}
+
+static int tray_icon_need(HWND hwnd, int cell) {
+    int name_w = measure_text_w(hwnd, g_font, L"航空母舰(5)");
+    for (int i = 0; i < g_cfg.n_ships; i++) {
+        const wchar_t *name = i < 5 ? SHIP_NAMES[i] : L"自定义舰";
+        int width = measure_text_w(hwnd, g_font, name);
+        if (width > name_w) {
+            name_w = width;
+        }
+    }
+    if (cell < MIN_CELL) {
+        cell = MIN_CELL;
+    }
+    return scale_px(12) + longest_ship_len() * cell + scale_px(8) + name_w + scale_px(8);
 }
 
 static int wrapped_text_height(HWND hwnd, HFONT font, const wchar_t *text, int width);
@@ -555,6 +584,18 @@ static int view_bottom_px(void) {
     return bottom > 0 ? bottom : 0;
 }
 
+static int intersects_view(int x, int y, int w, int h) {
+    RECT rc;
+    if (!g_hwnd) {
+        return 1;
+    }
+    GetClientRect(g_hwnd, &rc);
+    int sx = x - g_scroll_x;
+    int sy = y - g_scroll_y;
+    int bottom = g_paint_footer ? rc.bottom : view_bottom_px();
+    return sx + w > 0 && sy + h > 0 && sx < rc.right && sy < bottom;
+}
+
 static int fully_in_view(int x, int y, int w, int h) {
     RECT rc;
     if (!g_hwnd) {
@@ -757,6 +798,10 @@ static int side_min_width(HWND hwnd) {
     if (need < scale_px(280)) {
         need = scale_px(280);
     }
+    int tray_need = tray_icon_need(hwnd, MIN_CELL);
+    if (tray_need > need) {
+        need = tray_need;
+    }
     return need;
 }
 
@@ -853,6 +898,31 @@ static void compute_layout(HWND hwnd) {
         int cell_by_h = (client_h - board_y - reserved_below) / 10;
         cell = cell_by_w < cell_by_h ? cell_by_w : cell_by_h;
         cell = clamp_int(cell, MIN_CELL, MAX_CELL);
+        /* Tray icons use the board cell size. Keep the larger UI scale first;
+           only shrink cells after the scale is already at 100 and the side
+           panel would still push the fleet controls below the window. */
+        if (!stacked && scale <= 100) {
+            for (int fit_pass = 0; fit_pass < MAX_CELL && cell > MIN_CELL; fit_pass++) {
+                g_tray_cell = cell;
+                int trial_side = client_w - margin - (margin + g_label_w + cell * 10 + g_gap);
+                if (trial_side < 160) {
+                    trial_side = 160;
+                }
+                int trial_note_w = trial_side - scale_px(18);
+                if (trial_note_w < 80) {
+                    trial_note_w = 80;
+                }
+                int trial_note = wrapped_text_height(hwnd, g_font_small, note_text, trial_note_w);
+                int trial_head = side_head_height(hwnd, trial_side);
+                int trial_need = trial_head + side_controls_height(hwnd, trial_side, trial_note) + scale_px(6);
+                int budget = client_h - board_y - reserved_below;
+                if (trial_need <= budget) {
+                    break;
+                }
+                cell--;
+            }
+        }
+        g_tray_cell = cell;
 
         board_px = cell * 10;
         board_x = margin + g_label_w;
@@ -879,6 +949,51 @@ static void compute_layout(HWND hwnd) {
         }
         if (g_side_w < 120) {
             g_side_w = 120;
+        }
+        if (!stacked) {
+            int need = tray_icon_need(hwnd, cell);
+            if (g_side_w < need) {
+                int room = client_w - margin * 2 - g_label_w - g_gap - need;
+                int fit = room / 10;
+                if (fit >= MIN_CELL && fit < cell) {
+                    cell = fit;
+                    g_tray_cell = cell;
+                    board_px = cell * 10;
+                    side_x = board_x + board_px + g_gap;
+                    g_side_w = client_w - margin - side_x;
+                }
+            }
+        }
+        /* The shortest window cannot keep MIN_CELL and still show all ten rows
+           above the status footer. Shrink only as far as needed, and keep the
+           tray icons on that same cell size. */
+        {
+            int room = client_h - board_y - reserved_below;
+            int fit = room / 10;
+            if (fit < 18) {
+                fit = 18;
+            }
+            if (fit < cell) {
+                cell = fit;
+                g_tray_cell = cell;
+                board_px = cell * 10;
+                board_x = margin + g_label_w;
+                if (stacked) {
+                    side_x = margin;
+                    side_y = board_y + board_px + scale_px(12);
+                    g_side_w = client_w - margin * 2;
+                    if (g_side_w < 160) {
+                        g_side_w = client_w > margin ? client_w - margin : client_w;
+                    }
+                } else {
+                    side_x = board_x + board_px + g_gap;
+                    side_y = board_y;
+                    g_side_w = client_w - margin - side_x;
+                    if (g_side_w < 120) {
+                        g_side_w = 120;
+                    }
+                }
+            }
         }
         note_w = g_side_w - scale_px(18);
         if (note_w < 80) {
@@ -1229,7 +1344,7 @@ static void draw_board(HDC hdc) {
         swprintf(lab, 4, L"%d", c + 1);
         RECT box = {g_layout.board_x + c * cell, g_layout.board_y - g_label_h, g_layout.board_x + (c + 1) * cell,
                     g_layout.board_y};
-        if (fully_in_view(box.left, box.top, box.right - box.left, box.bottom - box.top)) {
+        if (intersects_view(box.left, box.top, box.right - box.left, box.bottom - box.top)) {
             DrawTextW(hdc, lab, -1, &box, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
         }
     }
@@ -1237,7 +1352,7 @@ static void draw_board(HDC hdc) {
         wchar_t lab[2] = {(wchar_t)(L'A' + r), 0};
         RECT box = {g_layout.board_x - g_label_w, g_layout.board_y + r * cell, g_layout.board_x - scale_px(2),
                     g_layout.board_y + (r + 1) * cell};
-        if (fully_in_view(box.left, box.top, box.right - box.left, box.bottom - box.top)) {
+        if (intersects_view(box.left, box.top, box.right - box.left, box.bottom - box.top)) {
             DrawTextW(hdc, lab, -1, &box, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
         }
     }
@@ -1247,7 +1362,7 @@ static void draw_board(HDC hdc) {
             int i = cell_at(r, c);
             RECT box = {g_layout.board_x + c * cell, g_layout.board_y + r * cell,
                         g_layout.board_x + (c + 1) * cell - 2, g_layout.board_y + (r + 1) * cell - 2};
-            if (!fully_in_view(box.left, box.top, box.right - box.left + 2, box.bottom - box.top + 2)) {
+            if (!intersects_view(box.left, box.top, box.right - box.left + 2, box.bottom - box.top + 2)) {
                 continue;
             }
             COLORREF bg = RGB(248, 244, 238);
@@ -1325,12 +1440,60 @@ static void draw_board(HDC hdc) {
     }
     if (g_drag_ship >= 0) {
         int len = g_cfg.lengths[g_drag_ship];
-        int ghost_w = g_drag_vertical ? cell - 6 : len * cell - 6;
-        int ghost_h = g_drag_vertical ? len * cell - 6 : cell - 6;
-        RECT ghost = {g_drag_x - ghost_w / 2, g_drag_y - ghost_h / 2, g_drag_x + ghost_w / 2, g_drag_y + ghost_h / 2};
-        HBRUSH br = CreateSolidBrush(g_drag_from_board ? RGB(190, 190, 194) : RGB(46, 92, 138));
-        FillRect(hdc, &ghost, br);
-        DeleteObject(br);
+        int over = -1;
+        if (g_drag_x >= g_layout.board_x && g_drag_y >= g_layout.board_y &&
+            g_drag_x < g_layout.board_x + cell * 10 && g_drag_y < g_layout.board_y + cell * 10) {
+            int c = (g_drag_x - g_layout.board_x) / cell;
+            int r = (g_drag_y - g_layout.board_y) / cell;
+            if (c >= 0 && c < 10 && r >= 0 && r < 10) {
+                over = cell_at(r, c);
+            }
+        }
+        COLORREF fill = g_drag_from_board ? RGB(190, 190, 194) : RGB(46, 92, 138);
+        if (over >= 0 && !g_drag_from_board) {
+            int row = over / 10;
+            int col = over % 10;
+            if (!g_drag_vertical && col + len > 10) {
+                col = 10 - len;
+            }
+            if (g_drag_vertical && row + len > 10) {
+                row = 10 - len;
+            }
+            int cells[6];
+            int n = icon_cells(g_drag_ship, row, col, g_drag_vertical, cells);
+            int bad = n != len || placement_overlaps_other(g_drag_ship, cells, n);
+            if (!bad) {
+                for (int k = 0; k < n; k++) {
+                    if (g_board.cells[cells[k]] == BS_MISS) {
+                        bad = 1;
+                    }
+                }
+            }
+            fill = bad ? RGB(176, 64, 64) : RGB(46, 92, 138);
+            for (int k = 0; k < n; k++) {
+                int rr = cells[k] / 10;
+                int cc = cells[k] % 10;
+                RECT piece = {g_layout.board_x + cc * cell + 2, g_layout.board_y + rr * cell + 2,
+                              g_layout.board_x + (cc + 1) * cell - 3, g_layout.board_y + (rr + 1) * cell - 3};
+                HBRUSH br = CreateSolidBrush(fill);
+                FillRect(hdc, &piece, br);
+                DeleteObject(br);
+            }
+        } else {
+            int ghost_w = g_drag_vertical ? cell - 2 : len * cell - 2;
+            int ghost_h = g_drag_vertical ? len * cell - 2 : cell - 2;
+            RECT ghost = {g_drag_x - ghost_w / 2, g_drag_y - ghost_h / 2, g_drag_x + ghost_w / 2,
+                          g_drag_y + ghost_h / 2};
+            HBRUSH br = CreateSolidBrush(fill);
+            FillRect(hdc, &ghost, br);
+            DeleteObject(br);
+            HPEN pen = CreatePen(PS_SOLID, 2, RGB(18, 42, 70));
+            HPEN old = SelectObject(hdc, pen);
+            SelectObject(hdc, GetStockObject(NULL_BRUSH));
+            Rectangle(hdc, ghost.left, ghost.top, ghost.right, ghost.bottom);
+            SelectObject(hdc, old);
+            DeleteObject(pen);
+        }
     }
 }
 
@@ -1381,51 +1544,42 @@ static void draw_side(HDC hdc) {
         wrap_text(hdc, L"敌方舰标：左键拖到棋盘", text_w, x, y, paint_h, 1);
         y += painted_wrap_height(g_hwnd, g_font, L"敌方舰标：左键拖到棋盘", text_w);
     }
-    int icon_h = side_tray_h() - scale_px(4);
-    if (icon_h < scale_px(16)) {
-        icon_h = scale_px(16);
-    }
-    int seg = scale_px(16);
-    /* Keep every tray icon, including the length-5 carrier, inside the panel
-       with a visible left edge. The small stacked window starts the side panel
-       at the content margin, so the icons sit a little further in than the text. */
+    int cell = g_layout.cell > 0 ? g_layout.cell : MIN_CELL;
+    int icon_h = cell;
     int tray_inset = scale_px(12);
     int tray_x = x + tray_inset;
     int tray_right_limit = x + g_side_w - scale_px(8);
-    if (tray_right_limit < tray_x + scale_px(24)) {
-        tray_right_limit = tray_x + scale_px(24);
+    if (tray_right_limit < tray_x + cell) {
+        tray_right_limit = tray_x + cell;
     }
     for (int i = 0; i < g_cfg.n_ships; i++) {
         int len = g_cfg.lengths[i];
         int placed = g_icon[i].placed;
-        int icon_w = len * seg + scale_px(4);
-        g_tray_rc[i].left = tray_x;
-        g_tray_rc[i].top = y;
-        g_tray_rc[i].right = tray_x + icon_w;
-        if (g_tray_rc[i].right > tray_right_limit) {
-            g_tray_rc[i].right = tray_right_limit;
+        int dragging = g_drag_ship == i;
+        int icon_top = y + (side_tray_h() - icon_h) / 2;
+        if (icon_top < y) {
+            icon_top = y;
         }
-        g_tray_rc[i].bottom = y + icon_h;
+        g_tray_rc[i].left = tray_x;
+        g_tray_rc[i].top = icon_top;
+        g_tray_rc[i].right = tray_x + len * cell;
+        g_tray_rc[i].bottom = icon_top + icon_h;
         RECT bar = g_tray_rc[i];
-        if (fully_in_view(bar.left, bar.top, bar.right - bar.left, bar.bottom - bar.top)) {
-            COLORREF fill = placed ? RGB(176, 176, 176) : RGB(46, 92, 138);
-            COLORREF edge = placed ? RGB(96, 96, 96) : RGB(18, 42, 70);
-            HBRUSH br = CreateSolidBrush(fill);
-            FillRect(hdc, &bar, br);
-            DeleteObject(br);
-            HPEN pen = CreatePen(PS_SOLID, 1, edge);
-            HPEN old = SelectObject(hdc, pen);
-            SelectObject(hdc, GetStockObject(NULL_BRUSH));
-            Rectangle(hdc, bar.left, bar.top, bar.right, bar.bottom);
-            for (int s = 1; s < len; s++) {
-                int sx = bar.left + scale_px(2) + s * seg;
-                if (sx > bar.left + 1 && sx < bar.right - 2) {
-                    MoveToEx(hdc, sx, bar.top + scale_px(3), NULL);
-                    LineTo(hdc, sx, bar.bottom - scale_px(3));
-                }
+        if (intersects_view(bar.left, bar.top, bar.right - bar.left, bar.bottom - bar.top)) {
+            COLORREF fill = placed || dragging ? RGB(176, 176, 176) : RGB(46, 92, 138);
+            COLORREF edge = placed || dragging ? RGB(96, 96, 96) : RGB(18, 42, 70);
+            for (int s = 0; s < len; s++) {
+                RECT piece = {bar.left + s * cell, bar.top, bar.left + (s + 1) * cell - 2, bar.bottom - 2};
+                HBRUSH br = CreateSolidBrush(fill);
+                FillRect(hdc, &piece, br);
+                DeleteObject(br);
+                HPEN pen = CreatePen(PS_SOLID, 1, edge);
+                HPEN old = SelectObject(hdc, pen);
+                SelectObject(hdc, GetStockObject(NULL_BRUSH));
+                Rectangle(hdc, piece.left, piece.top, piece.right, piece.bottom);
+                SelectObject(hdc, old);
+                DeleteObject(pen);
             }
-            SelectObject(hdc, old);
-            DeleteObject(pen);
         }
         const wchar_t *name = i < 5 ? SHIP_NAMES[i] : L"自定义舰";
         SetTextColor(hdc, placed ? RGB(120, 120, 120) : RGB(30, 30, 30));
@@ -1437,8 +1591,12 @@ static void draw_side(HDC hdc) {
         if (name_x < bar.right + scale_px(4)) {
             name_x = bar.right + scale_px(4);
         }
-        if (fully_in_view(name_x, y, name_w, icon_h)) {
-            TextOutW(hdc, name_x, y + scale_px(2), name, (int)wcslen(name));
+        int name_y = icon_top + (icon_h - side_line_h()) / 2;
+        if (name_y < icon_top) {
+            name_y = icon_top;
+        }
+        if (intersects_view(name_x, name_y, name_w, side_line_h())) {
+            TextOutW(hdc, name_x, name_y, name, (int)wcslen(name));
         }
         y += side_tray_h();
     }
@@ -2205,43 +2363,61 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
         mmi->ptMinTrackSize.y = 480;
         return 0;
     }
+    case WM_ERASEBKGND:
+        return 1;
     case WM_PAINT: {
         PAINTSTRUCT ps;
         HDC hdc = BeginPaint(hwnd, &ps);
         RECT rc;
         GetClientRect(hwnd, &rc);
+        int width = rc.right - rc.left;
+        int height = rc.bottom - rc.top;
+        if (width < 1) {
+            width = 1;
+        }
+        if (height < 1) {
+            height = 1;
+        }
+        HDC mem = CreateCompatibleDC(hdc);
+        HBITMAP bmp = CreateCompatibleBitmap(hdc, width, height);
+        HGDIOBJ old_bmp = SelectObject(mem, bmp);
         HBRUSH bg = CreateSolidBrush(RGB(252, 250, 246));
-        FillRect(hdc, &rc, bg);
+        FillRect(mem, &rc, bg);
         DeleteObject(bg);
         int view_bottom = rc.bottom - g_footer_h;
         if (view_bottom < 1) {
             view_bottom = 1;
         }
         HRGN clip = CreateRectRgn(0, 0, rc.right, view_bottom);
-        SelectClipRgn(hdc, clip);
-        SetViewportOrgEx(hdc, -g_scroll_x, -g_scroll_y, NULL);
-        draw_board(hdc);
-        draw_side(hdc);
-        draw_note(hdc);
+        SelectClipRgn(mem, clip);
+        SetViewportOrgEx(mem, -g_scroll_x, -g_scroll_y, NULL);
+        draw_board(mem);
+        draw_side(mem);
+        draw_note(mem);
         if (g_footer_h <= 0) {
-            draw_status_block(hdc, rc.right);
+            draw_status_block(mem, rc.right);
         }
-        SelectClipRgn(hdc, NULL);
+        SelectClipRgn(mem, NULL);
         DeleteObject(clip);
-        SetViewportOrgEx(hdc, 0, 0, NULL);
+        SetViewportOrgEx(mem, 0, 0, NULL);
         if (g_footer_h > 0) {
             RECT band = {0, view_bottom, rc.right, rc.bottom};
             HBRUSH band_br = CreateSolidBrush(RGB(252, 250, 246));
-            FillRect(hdc, &band, band_br);
+            FillRect(mem, &band, band_br);
             DeleteObject(band_br);
             HPEN pen = CreatePen(PS_SOLID, 1, RGB(210, 206, 198));
-            HPEN old = SelectObject(hdc, pen);
-            MoveToEx(hdc, 0, view_bottom, NULL);
-            LineTo(hdc, rc.right, view_bottom);
-            SelectObject(hdc, old);
+            HPEN old = SelectObject(mem, pen);
+            MoveToEx(mem, 0, view_bottom, NULL);
+            LineTo(mem, rc.right, view_bottom);
+            SelectObject(mem, old);
             DeleteObject(pen);
-            draw_status_block(hdc, rc.right);
+            draw_status_block(mem, rc.right);
         }
+        BitBlt(hdc, ps.rcPaint.left, ps.rcPaint.top, ps.rcPaint.right - ps.rcPaint.left,
+               ps.rcPaint.bottom - ps.rcPaint.top, mem, ps.rcPaint.left, ps.rcPaint.top, SRCCOPY);
+        SelectObject(mem, old_bmp);
+        DeleteObject(bmp);
+        DeleteDC(mem);
         EndPaint(hwnd, &ps);
         return 0;
     }
@@ -2272,6 +2448,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
             g_drag_y = cy;
             SetCapture(hwnd);
             InvalidateRect(hwnd, NULL, FALSE);
+            UpdateWindow(hwnd);
             return 0;
         }
         if (cell >= 0 && g_cover[cell] >= 0) {
@@ -2282,6 +2459,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
             g_drag_y = cy;
             SetCapture(hwnd);
             InvalidateRect(hwnd, NULL, FALSE);
+            UpdateWindow(hwnd);
             return 0;
         }
         if (cell >= 0) {
@@ -2295,12 +2473,14 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
             g_drag_x = GET_X_LPARAM(lParam) + g_scroll_x;
             g_drag_y = GET_Y_LPARAM(lParam) + g_scroll_y;
             InvalidateRect(hwnd, NULL, FALSE);
+            UpdateWindow(hwnd);
         }
         return 0;
     case WM_RBUTTONDOWN:
         if (g_drag_ship >= 0 && !g_drag_from_board) {
             g_drag_vertical = !g_drag_vertical;
             InvalidateRect(hwnd, NULL, FALSE);
+            UpdateWindow(hwnd);
             return 0;
         }
         break;
@@ -2521,8 +2701,8 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE prev, PWSTR cmd, int show) {
     wc.hInstance = inst;
     wc.lpszClassName = L"HasbroBattleshipAdvisor";
     wc.hCursor = LoadCursor(NULL, IDC_ARROW);
-    wc.hbrBackground = (HBRUSH)(COLOR_WINDOW + 1);
-    wc.style = CS_HREDRAW | CS_VREDRAW;
+    wc.hbrBackground = NULL;
+    wc.style = CS_HREDRAW | CS_VREDRAW | CS_OWNDC;
     RegisterClassW(&wc);
 
     RECT work;
@@ -2547,7 +2727,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE prev, PWSTR cmd, int show) {
     int win_y = work.top + (work_h - win_h) / 2;
 
     g_hwnd = CreateWindowW(L"HasbroBattleshipAdvisor", L"Hasbro Battleship 战术辅助（离线）",
-                           WS_OVERLAPPEDWINDOW | WS_VSCROLL | WS_HSCROLL,
+                           WS_OVERLAPPEDWINDOW | WS_VSCROLL | WS_HSCROLL | WS_CLIPCHILDREN,
                            win_x, win_y, win_w, win_h, NULL, NULL, inst, NULL);
     ShowWindow(g_hwnd, show);
     UpdateWindow(g_hwnd);
