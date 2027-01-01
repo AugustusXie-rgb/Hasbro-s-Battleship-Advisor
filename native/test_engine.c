@@ -3,6 +3,7 @@
 
 #include <math.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 static int failures = 0;
@@ -160,6 +161,47 @@ int main(void) {
     int used = 0;
     bs_enemy_history(&loaded, enemy_prior, &used);
     expect(used == 1 && enemy_prior[cell(4, 4)] > 0.9, "complete enemy layout updates shot history");
+
+    expect(hba_algorithm_api() == 2, "algorithm api version stays 2");
+    BsGameRecord loss;
+    memset(&loss, 0, sizeof(loss));
+    loss.win = 0;
+    loss.shots = 6;
+    loss.n_ships = 5;
+    loss.lengths[0] = 5;
+    loss.lengths[1] = 4;
+    loss.lengths[2] = 3;
+    loss.lengths[3] = 3;
+    loss.lengths[4] = 2;
+    loss.enemy_known = 1;
+    loss.enemy_mark[cell(1, 1)] = BS_MARK_HIT;
+    loss.enemy_mark[cell(1, 2)] = BS_MARK_MISS;
+    loss.enemy_mark[cell(6, 6)] = BS_MARK_SUNK;
+    loss.enemy_mark[cell(6, 7)] = BS_MARK_SUNK;
+    loss.sunk_n = 1;
+    loss.sunk_len[0] = 2;
+    loss.sunk_row[0] = 6;
+    loss.sunk_col[0] = 6;
+    loss.sunk_vertical[0] = 0;
+    system("rm -rf /tmp/hba-games-dir && mkdir -p /tmp/hba-games-dir");
+    char written[256];
+    expect(bs_game_save_dir(&loss, "/tmp/hba-games-dir", written, (int)sizeof(written)), "lost game writes its own file");
+    BsGameRecord loaded_loss;
+    expect(bs_game_read(&loaded_loss, written), "lost game file reloads");
+    expect(!loaded_loss.win && loaded_loss.enemy_known && !loaded_loss.enemy_complete, "loss keeps a partial enemy board");
+    expect(loaded_loss.enemy_mark[cell(1, 1)] == BS_MARK_HIT && loaded_loss.enemy_mark[cell(1, 2)] == BS_MARK_MISS,
+           "loss keeps hits and misses");
+    expect(loaded_loss.sunk_n == 1 && loaded_loss.enemy_mark[cell(6, 6)] == BS_MARK_SUNK, "loss keeps the placed sunk ship");
+    BsDatabase partial;
+    expect(bs_games_load_dir(&partial, "/tmp/hba-games-dir") && partial.n == 1, "game directory loads the lost game");
+    double partial_prior[BS_CELLS];
+    int partial_used = 0;
+    bs_enemy_history(&partial, partial_prior, &partial_used);
+    expect(partial_used == 1 && partial_prior[cell(1, 1)] > 0.9, "partial loss updates shot history");
+    expect(partial_prior[cell(1, 2)] < 0.1, "recorded miss lowers that cell in shot history");
+    BsOpeningPick loss_pick;
+    expect(bs_recommend_opening(&open_cfg, &partial, 19u, &loss_pick), "opening recommendation uses a partial loss");
+    expect(loss_pick.enemy_records == 1, "opening recommendation counts the partial loss");
 
     if (failures) {
         fprintf(stderr, "%d tests failed\n", failures);

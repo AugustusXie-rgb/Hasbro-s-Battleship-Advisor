@@ -2,12 +2,16 @@
 
 这是一个完全本地运行的经典战舰棋战术辅助工具。双击 Windows 可执行文件即可使用，运行时不需要联网。
 
-## 直接运行
+## 安装后运行
 
 Windows 64 位：
 
-1. 打开 `dist/HasbroBattleshipAdvisor.exe`
-2. 双击运行
+1. 打开 `dist/HasbroBattleshipAdvisor-Setup.exe`
+2. 确认安装位置后点 **安装**
+
+默认安装到 `%LOCALAPPDATA%\HasbroBattleshipAdvisor\`。这个目录里同时有程序、`hba_algorithm.dll` 和 `data\games\`。安装后仍可完全离线使用。
+
+也可以不安装，直接运行 `dist/HasbroBattleshipAdvisor.exe`，但同一目录必须有 `hba_algorithm.dll`。
 
 不需要安装 Python，也不需要联网。若 Windows SmartScreen 提示未知应用，选择“仍要运行”即可；这是本地未签名程序的常见提示。
 
@@ -46,7 +50,7 @@ Windows 64 位：
 - **红色饱和度**：下一步推荐强度。红色越深、越饱和，越建议打这一格。
 - 状态栏中的 **推荐下一步** 不一定等于 **当前最高命中率格**。
 
-本地战绩库里若已有完整的敌方布阵，搜索阶段的推荐分数会参考这些历史格子的出现频率。格子上的数字仍是当前标注下的命中概率，不会改写成历史频率。
+本地对局里只要记下了命中、未命中或击沉位置，搜索阶段的推荐分数就会参考这些格子的出现频率。败局即使没有完整敌方布阵，也会参与。格子上的数字仍是当前标注下的命中概率，不会改写成历史频率。
 
 ## 推荐开局布阵
 
@@ -61,15 +65,15 @@ Windows 64 位：
 
 ## 本地战绩库
 
-点 **保存本局胜负**，选择本局获胜或失败。记录只写在本机，不联网。
+点 **保存本局胜负**，选择本局获胜或失败。失败也会保存。记录只写在本机，不联网。
 
-默认文件：
+每一局写成一个独立文件，目录是程序旁边的：
 
-`%LOCALAPPDATA%\HasbroBattleshipAdvisor\games.txt`
+`data\games\game-YYYYMMDD-HHMMSS-NNN.hbg`
 
-若系统没有 `LOCALAPPDATA`，则写在可执行文件旁边的 `HasbroBattleshipAdvisor-games.txt`。窗口里的 **说明** 会显示当前实际路径。
+安装后的默认位置是 `%LOCALAPPDATA%\HasbroBattleshipAdvisor\data\games\`。窗口里的 **说明** 会显示当前实际目录，以及算法文件 `hba_algorithm.dll` 的路径。
 
-每条记录包含胜负、射击格数；若本局采用了开局布阵，还会记下我方布阵；若五艘敌方舰标都已放下，还会记下完整敌方布阵。之后的开局推荐和搜索推荐会读取这些记录。
+每局都会保存胜负、射击格数、已经标出的命中、未命中、已放下的击沉舰标；若采用了开局布阵，还会记下我方布阵。五艘敌舰标都放下时，这一局同时记为完整敌方布阵。之后的开局推荐和搜索推荐会读取这些记录。文件格式和算法接口见 `docs/local-files.md`。
 
 ## 为什么不每步都打最高概率格
 
@@ -91,6 +95,8 @@ make -C native test
 python3 tests/test_probability.py
 make -C native win
 ```
+
+`make -C native win` 会生成 `dist/HasbroBattleshipAdvisor.exe`、`dist/hba_algorithm.dll` 和 `dist/HasbroBattleshipAdvisor-Setup.exe`。
 
 Windows 上若要自己编译，先安装 MinGW-w64，再双击或运行 `scripts/build_windows.bat`。
 

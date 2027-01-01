@@ -5,8 +5,12 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #ifdef _WIN32
 #include <windows.h>
+#else
+#include <dirent.h>
+#include <sys/stat.h>
 #endif
 
 static unsigned adv_rng = 1;
@@ -14,6 +18,10 @@ static unsigned adv_rng = 1;
 static unsigned adv_next(void) {
     adv_rng = adv_rng * 1664525u + 1013904223u;
     return adv_rng;
+}
+
+int hba_algorithm_api(void) {
+    return HBA_ALGORITHM_API;
 }
 
 void bs_db_clear(BsDatabase *db) {
@@ -33,78 +41,434 @@ static int parse_occ(const char *text, unsigned char *occ) {
     return 1;
 }
 
-int bs_db_load(BsDatabase *db, const char *path) {
-    bs_db_clear(db);
-    if (!path || !path[0]) {
+static void normalize_record(BsGameRecord *rec) {
+    rec->win = rec->win ? 1 : 0;
+    rec->has_own = rec->has_own ? 1 : 0;
+    rec->enemy_complete = rec->enemy_complete ? 1 : 0;
+    if (rec->n_ships <= 0 || rec->n_ships > BS_MAX_SHIPS) {
+        rec->n_ships = 5;
+        rec->lengths[0] = 5;
+        rec->lengths[1] = 4;
+        rec->lengths[2] = 3;
+        rec->lengths[3] = 3;
+        rec->lengths[4] = 2;
+    }
+    int known = 0;
+    for (int i = 0; i < BS_CELLS; i++) {
+        unsigned char mark = rec->enemy_mark[i];
+        if (mark != BS_MARK_MISS && mark != BS_MARK_HIT && mark != BS_MARK_SUNK) {
+            mark = BS_MARK_UNKNOWN;
+        }
+        if (rec->enemy_complete && mark == BS_MARK_UNKNOWN) {
+            mark = rec->enemy_occ[i] ? BS_MARK_HIT : BS_MARK_MISS;
+        }
+        rec->enemy_mark[i] = mark;
+        rec->enemy_occ[i] = (mark == BS_MARK_HIT || mark == BS_MARK_SUNK) ? 1 : 0;
+        if (mark != BS_MARK_UNKNOWN) {
+            known = 1;
+        }
+        rec->own_occ[i] = rec->has_own && rec->own_occ[i] ? 1 : 0;
+    }
+    rec->enemy_known = known || rec->enemy_known ? 1 : 0;
+    if (rec->sunk_n < 0) {
+        rec->sunk_n = 0;
+    }
+    if (rec->sunk_n > BS_MAX_SHIPS) {
+        rec->sunk_n = BS_MAX_SHIPS;
+    }
+}
+
+static int parse_hba1_line(const char *line, BsGameRecord *rec) {
+    memset(rec, 0, sizeof(*rec));
+    char own[128];
+    char enemy[128];
+    int got = sscanf(line, "game win=%d shots=%d own=%d enemy=%d %127s %127s", &rec->win, &rec->shots, &rec->has_own,
+                     &rec->enemy_complete, own, enemy);
+    if (got != 6) {
         return 0;
     }
-    FILE *fp = fopen(path, "r");
+    if (rec->has_own && !parse_occ(own, rec->own_occ)) {
+        return 0;
+    }
+    if (rec->enemy_complete && !parse_occ(enemy, rec->enemy_occ)) {
+        return 0;
+    }
+    rec->enemy_known = rec->enemy_complete;
+    normalize_record(rec);
+    return 1;
+}
+
+static int read_game_fp(FILE *fp, BsGameRecord *rec) {
+    memset(rec, 0, sizeof(*rec));
+    char line[256];
+    if (!fgets(line, sizeof(line), fp) || strncmp(line, "HBA-GAME 1", 10) != 0) {
+        return 0;
+    }
+    int saw_board = 0;
+    while (fgets(line, sizeof(line), fp)) {
+        if (strncmp(line, "result ", 7) == 0) {
+            rec->win = strstr(line, "win") != NULL;
+        } else if (strncmp(line, "shots ", 6) == 0) {
+            rec->shots = atoi(line + 6);
+        } else if (strncmp(line, "fleet ", 6) == 0) {
+            char *p = line + 6;
+            rec->n_ships = atoi(p);
+            if (rec->n_ships < 0) {
+                rec->n_ships = 0;
+            }
+            if (rec->n_ships > BS_MAX_SHIPS) {
+                rec->n_ships = BS_MAX_SHIPS;
+            }
+            for (int s = 0; s < rec->n_ships; s++) {
+                while (*p && *p != ' ') {
+                    p++;
+                }
+                while (*p == ' ') {
+                    p++;
+                }
+                rec->lengths[s] = atoi(p);
+            }
+        } else if (strncmp(line, "own ", 4) == 0) {
+            rec->has_own = atoi(line + 4) ? 1 : 0;
+        } else if (strncmp(line, "own-occ ", 8) == 0) {
+            if (rec->has_own && !parse_occ(line + 8, rec->own_occ)) {
+                return 0;
+            }
+        } else if (strncmp(line, "enemy-known ", 12) == 0) {
+            rec->enemy_known = atoi(line + 12) ? 1 : 0;
+        } else if (strncmp(line, "enemy-complete ", 15) == 0) {
+            rec->enemy_complete = atoi(line + 15) ? 1 : 0;
+        } else if (strncmp(line, "enemy-board ", 12) == 0) {
+            const char *board = line + 12;
+            if ((int)strlen(board) < BS_CELLS) {
+                return 0;
+            }
+            for (int i = 0; i < BS_CELLS; i++) {
+                char ch = board[i];
+                if (ch == 'm') {
+                    rec->enemy_mark[i] = BS_MARK_MISS;
+                } else if (ch == 'h') {
+                    rec->enemy_mark[i] = BS_MARK_HIT;
+                } else if (ch == 's') {
+                    rec->enemy_mark[i] = BS_MARK_SUNK;
+                } else if (ch == '.') {
+                    rec->enemy_mark[i] = BS_MARK_UNKNOWN;
+                } else {
+                    return 0;
+                }
+            }
+            saw_board = 1;
+        } else if (strncmp(line, "sunk ", 5) == 0) {
+            rec->sunk_n = atoi(line + 5);
+        } else if (strncmp(line, "sunk-ship ", 10) == 0) {
+            int index = 0;
+            int len = 0;
+            int row = 0;
+            int col = 0;
+            int vertical = 0;
+            if (sscanf(line, "sunk-ship %d %d %d %d %d", &index, &len, &row, &col, &vertical) == 5 && index >= 0 &&
+                index < BS_MAX_SHIPS) {
+                rec->sunk_len[index] = len;
+                rec->sunk_row[index] = row;
+                rec->sunk_col[index] = col;
+                rec->sunk_vertical[index] = vertical ? 1 : 0;
+                if (index + 1 > rec->sunk_n) {
+                    rec->sunk_n = index + 1;
+                }
+            }
+        }
+    }
+    if (!saw_board && rec->enemy_known) {
+        return 0;
+    }
+    normalize_record(rec);
+    return 1;
+}
+
+static int write_game_fp(FILE *fp, const BsGameRecord *src) {
+    BsGameRecord rec = *src;
+    normalize_record(&rec);
+    fprintf(fp, "HBA-GAME 1\n");
+    fprintf(fp, "result %s\n", rec.win ? "win" : "loss");
+    fprintf(fp, "shots %d\n", rec.shots);
+    fprintf(fp, "fleet %d", rec.n_ships);
+    for (int s = 0; s < rec.n_ships; s++) {
+        fprintf(fp, " %d", rec.lengths[s]);
+    }
+    fprintf(fp, "\n");
+    fprintf(fp, "own %d\n", rec.has_own);
+    fprintf(fp, "own-occ ");
+    if (rec.has_own) {
+        for (int i = 0; i < BS_CELLS; i++) {
+            fputc(rec.own_occ[i] ? '1' : '0', fp);
+        }
+    } else {
+        fputc('-', fp);
+    }
+    fprintf(fp, "\n");
+    fprintf(fp, "enemy-known %d\n", rec.enemy_known);
+    fprintf(fp, "enemy-complete %d\n", rec.enemy_complete);
+    fprintf(fp, "enemy-board ");
+    for (int i = 0; i < BS_CELLS; i++) {
+        char ch = '.';
+        if (rec.enemy_mark[i] == BS_MARK_MISS) {
+            ch = 'm';
+        } else if (rec.enemy_mark[i] == BS_MARK_HIT) {
+            ch = 'h';
+        } else if (rec.enemy_mark[i] == BS_MARK_SUNK) {
+            ch = 's';
+        }
+        fputc(ch, fp);
+    }
+    fprintf(fp, "\n");
+    fprintf(fp, "sunk %d\n", rec.sunk_n);
+    for (int s = 0; s < rec.sunk_n; s++) {
+        fprintf(fp, "sunk-ship %d %d %d %d %d\n", s, rec.sunk_len[s], rec.sunk_row[s], rec.sunk_col[s],
+                rec.sunk_vertical[s]);
+    }
+    return 1;
+}
+
+static FILE *open_path(const char *path, const char *mode) {
+    return (path && path[0]) ? fopen(path, mode) : NULL;
+}
+
+#ifdef _WIN32
+static FILE *open_wide(const wchar_t *path, const wchar_t *mode) {
+    return (path && path[0]) ? _wfopen(path, mode) : NULL;
+}
+
+#endif
+
+int bs_game_read(BsGameRecord *rec, const char *path) {
+    if (!rec) {
+        return 0;
+    }
+    FILE *fp = open_path(path, "r");
+    if (!fp) {
+        return 0;
+    }
+    int ok = read_game_fp(fp, rec);
+    fclose(fp);
+    return ok;
+}
+
+int bs_game_write(const BsGameRecord *rec, const char *path) {
+    if (!rec) {
+        return 0;
+    }
+    FILE *fp = open_path(path, "w");
+    if (!fp) {
+        return 0;
+    }
+    int ok = write_game_fp(fp, rec);
+    fclose(fp);
+    return ok;
+}
+
+#ifndef _WIN32
+static int ends_with_hbg(const char *name) {
+    size_t n = strlen(name);
+    return n > 4 && strcmp(name + n - 4, ".hbg") == 0;
+}
+#endif
+
+int bs_games_load_dir(BsDatabase *db, const char *dir) {
+    bs_db_clear(db);
+    if (!dir || !dir[0]) {
+        return 0;
+    }
+#ifdef _WIN32
+    wchar_t wdir[MAX_PATH];
+    if (!MultiByteToWideChar(CP_UTF8, 0, dir, -1, wdir, MAX_PATH)) {
+        return 0;
+    }
+    return bs_games_load_dir_w(db, wdir);
+#else
+    DIR *dp = opendir(dir);
+    if (!dp) {
+        return 0;
+    }
+    char names[BS_DB_MAX][256];
+    int count = 0;
+    struct dirent *ent;
+    while ((ent = readdir(dp)) != NULL && count < BS_DB_MAX) {
+        if (!ends_with_hbg(ent->d_name)) {
+            continue;
+        }
+        snprintf(names[count], sizeof(names[count]), "%s", ent->d_name);
+        count++;
+    }
+    closedir(dp);
+    for (int i = 0; i < count; i++) {
+        for (int j = i + 1; j < count; j++) {
+            if (strcmp(names[j], names[i]) < 0) {
+                char tmp[256];
+                memcpy(tmp, names[i], sizeof(tmp));
+                memcpy(names[i], names[j], sizeof(tmp));
+                memcpy(names[j], tmp, sizeof(tmp));
+            }
+        }
+    }
+    for (int i = 0; i < count && db->n < BS_DB_MAX; i++) {
+        char path[512];
+        snprintf(path, sizeof(path), "%s/%s", dir, names[i]);
+        BsGameRecord rec;
+        if (bs_game_read(&rec, path)) {
+            db->games[db->n++] = rec;
+        }
+    }
+    return 1;
+#endif
+}
+
+int bs_game_save_dir(const BsGameRecord *rec, const char *dir, char *written, int written_len) {
+    if (!rec || !dir || !dir[0]) {
+        return 0;
+    }
+#ifdef _WIN32
+    (void)written;
+    (void)written_len;
+    return 0;
+#else
+    mkdir(dir, 0755);
+    time_t now = time(NULL);
+    struct tm tm_now;
+    localtime_r(&now, &tm_now);
+    for (int seq = 1; seq < 1000; seq++) {
+        char path[512];
+        snprintf(path, sizeof(path), "%s/game-%04d%02d%02d-%02d%02d%02d-%03d.hbg", dir, tm_now.tm_year + 1900,
+                 tm_now.tm_mon + 1, tm_now.tm_mday, tm_now.tm_hour, tm_now.tm_min, tm_now.tm_sec, seq);
+        FILE *probe = fopen(path, "r");
+        if (probe) {
+            fclose(probe);
+            continue;
+        }
+        if (!bs_game_write(rec, path)) {
+            return 0;
+        }
+        if (written && written_len > 0) {
+            snprintf(written, (size_t)written_len, "%s", path);
+        }
+        return 1;
+    }
+    return 0;
+#endif
+}
+
+int bs_db_load(BsDatabase *db, const char *path) {
+    bs_db_clear(db);
+    FILE *fp = open_path(path, "r");
     if (!fp) {
         return 0;
     }
     char line[512];
-    if (!fgets(line, sizeof(line), fp) || strncmp(line, "HBA1", 4) != 0) {
+    if (!fgets(line, sizeof(line), fp)) {
+        fclose(fp);
+        return 0;
+    }
+    if (strncmp(line, "HBA-GAME 1", 10) == 0) {
+        fclose(fp);
+        BsGameRecord rec;
+        if (!bs_game_read(&rec, path)) {
+            return 0;
+        }
+        db->games[db->n++] = rec;
+        return 1;
+    }
+    if (strncmp(line, "HBA1", 4) != 0) {
         fclose(fp);
         return 0;
     }
     while (db->n < BS_DB_MAX && fgets(line, sizeof(line), fp)) {
         BsGameRecord rec;
-        memset(&rec, 0, sizeof(rec));
-        char own[128];
-        char enemy[128];
-        int got = sscanf(line, "game win=%d shots=%d own=%d enemy=%d %127s %127s", &rec.win, &rec.shots,
-                         &rec.has_own, &rec.enemy_complete, own, enemy);
-        if (got != 6) {
-            continue;
+        if (parse_hba1_line(line, &rec)) {
+            db->games[db->n++] = rec;
         }
-        if (rec.has_own && !parse_occ(own, rec.own_occ)) {
-            continue;
-        }
-        if (rec.enemy_complete && !parse_occ(enemy, rec.enemy_occ)) {
-            continue;
-        }
-        rec.win = rec.win ? 1 : 0;
-        db->games[db->n++] = rec;
     }
     fclose(fp);
     return 1;
 }
 
-#ifdef _WIN32
-static FILE *open_wide(const wchar_t *path, const wchar_t *mode) {
-    return path ? _wfopen(path, mode) : NULL;
+int bs_db_store(const BsDatabase *db, const char *path) {
+    if (!db || !path || !path[0]) {
+        return 0;
+    }
+    FILE *fp = fopen(path, "w");
+    if (!fp) {
+        return 0;
+    }
+    fprintf(fp, "HBA1\n");
+    for (int i = 0; i < db->n; i++) {
+        const BsGameRecord *rec = &db->games[i];
+        char own[BS_CELLS + 1];
+        char enemy[BS_CELLS + 1];
+        for (int c = 0; c < BS_CELLS; c++) {
+            own[c] = rec->has_own && rec->own_occ[c] ? '1' : '0';
+            enemy[c] = rec->enemy_complete && rec->enemy_occ[c] ? '1' : '0';
+        }
+        own[BS_CELLS] = 0;
+        enemy[BS_CELLS] = 0;
+        fprintf(fp, "game win=%d shots=%d own=%d enemy=%d %s %s\n", rec->win, rec->shots, rec->has_own,
+                rec->enemy_complete, own, enemy);
+    }
+    fclose(fp);
+    return 1;
 }
 
+int bs_games_import_hba1(BsDatabase *db, const char *path, const char *dir) {
+    BsDatabase old;
+    if (!bs_db_load(&old, path) || old.n <= 0) {
+        return 0;
+    }
+    int imported = 0;
+    for (int i = 0; i < old.n; i++) {
+        if (bs_game_save_dir(&old.games[i], dir, NULL, 0)) {
+            imported++;
+        }
+    }
+    if (db) {
+        bs_games_load_dir(db, dir);
+    }
+    return imported;
+}
+
+#ifdef _WIN32
 int bs_db_load_w(BsDatabase *db, const wchar_t *path) {
     bs_db_clear(db);
     FILE *fp = open_wide(path, L"r");
     if (!fp) {
         return 0;
     }
-    /* Reuse the text parser by copying through a temp narrow read. */
     char line[512];
-    if (!fgets(line, sizeof(line), fp) || strncmp(line, "HBA1", 4) != 0) {
+    if (!fgets(line, sizeof(line), fp)) {
+        fclose(fp);
+        return 0;
+    }
+    if (strncmp(line, "HBA-GAME 1", 10) == 0) {
+        fclose(fp);
+        BsGameRecord rec;
+        FILE *again = open_wide(path, L"r");
+        if (!again) {
+            return 0;
+        }
+        int ok = read_game_fp(again, &rec);
+        fclose(again);
+        if (!ok) {
+            return 0;
+        }
+        db->games[db->n++] = rec;
+        return 1;
+    }
+    if (strncmp(line, "HBA1", 4) != 0) {
         fclose(fp);
         return 0;
     }
     while (db->n < BS_DB_MAX && fgets(line, sizeof(line), fp)) {
         BsGameRecord rec;
-        memset(&rec, 0, sizeof(rec));
-        char own[128];
-        char enemy[128];
-        int got = sscanf(line, "game win=%d shots=%d own=%d enemy=%d %127s %127s", &rec.win, &rec.shots,
-                         &rec.has_own, &rec.enemy_complete, own, enemy);
-        if (got != 6) {
-            continue;
+        if (parse_hba1_line(line, &rec)) {
+            db->games[db->n++] = rec;
         }
-        if (rec.has_own && !parse_occ(own, rec.own_occ)) {
-            continue;
-        }
-        if (rec.enemy_complete && !parse_occ(enemy, rec.enemy_occ)) {
-            continue;
-        }
-        rec.win = rec.win ? 1 : 0;
-        db->games[db->n++] = rec;
     }
     fclose(fp);
     return 1;
@@ -135,33 +499,105 @@ int bs_db_store_w(const BsDatabase *db, const wchar_t *path) {
     fclose(fp);
     return 1;
 }
-#endif
 
-int bs_db_store(const BsDatabase *db, const char *path) {
-    if (!db || !path || !path[0]) {
+int bs_games_load_dir_w(BsDatabase *db, const wchar_t *dir) {
+    bs_db_clear(db);
+    if (!dir || !dir[0]) {
         return 0;
     }
-    FILE *fp = fopen(path, "w");
-    if (!fp) {
-        return 0;
+    wchar_t pattern[MAX_PATH];
+    swprintf(pattern, MAX_PATH, L"%ls\\*.hbg", dir);
+    WIN32_FIND_DATAW fd;
+    HANDLE find = FindFirstFileW(pattern, &fd);
+    if (find == INVALID_HANDLE_VALUE) {
+        return 1;
     }
-    fprintf(fp, "HBA1\n");
-    for (int i = 0; i < db->n; i++) {
-        const BsGameRecord *rec = &db->games[i];
-        char own[BS_CELLS + 1];
-        char enemy[BS_CELLS + 1];
-        for (int c = 0; c < BS_CELLS; c++) {
-            own[c] = rec->has_own && rec->own_occ[c] ? '1' : '0';
-            enemy[c] = rec->enemy_complete && rec->enemy_occ[c] ? '1' : '0';
+    wchar_t names[BS_DB_MAX][MAX_PATH];
+    int count = 0;
+    do {
+        if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
+            continue;
         }
-        own[BS_CELLS] = 0;
-        enemy[BS_CELLS] = 0;
-        fprintf(fp, "game win=%d shots=%d own=%d enemy=%d %s %s\n", rec->win, rec->shots, rec->has_own,
-                rec->enemy_complete, own, enemy);
+        if (count < BS_DB_MAX) {
+            wcsncpy(names[count], fd.cFileName, MAX_PATH - 1);
+            names[count][MAX_PATH - 1] = 0;
+            count++;
+        }
+    } while (FindNextFileW(find, &fd));
+    FindClose(find);
+    for (int i = 0; i < count; i++) {
+        for (int j = i + 1; j < count; j++) {
+            if (wcscmp(names[j], names[i]) < 0) {
+                wchar_t tmp[MAX_PATH];
+                wcsncpy(tmp, names[i], MAX_PATH);
+                wcsncpy(names[i], names[j], MAX_PATH);
+                wcsncpy(names[j], tmp, MAX_PATH);
+            }
+        }
     }
-    fclose(fp);
+    for (int i = 0; i < count && db->n < BS_DB_MAX; i++) {
+        wchar_t path[MAX_PATH];
+        swprintf(path, MAX_PATH, L"%ls\\%ls", dir, names[i]);
+        FILE *fp = open_wide(path, L"r");
+        if (!fp) {
+            continue;
+        }
+        BsGameRecord rec;
+        int ok = read_game_fp(fp, &rec);
+        fclose(fp);
+        if (ok) {
+            db->games[db->n++] = rec;
+        }
+    }
     return 1;
 }
+
+int bs_game_save_dir_w(const BsGameRecord *rec, const wchar_t *dir, wchar_t *written, int written_len) {
+    if (!rec || !dir || !dir[0]) {
+        return 0;
+    }
+    CreateDirectoryW(dir, NULL);
+    SYSTEMTIME st;
+    GetLocalTime(&st);
+    for (int seq = 1; seq < 1000; seq++) {
+        wchar_t path[MAX_PATH];
+        swprintf(path, MAX_PATH, L"%ls\\game-%04d%02d%02d-%02d%02d%02d-%03d.hbg", dir, st.wYear, st.wMonth, st.wDay,
+                 st.wHour, st.wMinute, st.wSecond, seq);
+        if (GetFileAttributesW(path) != INVALID_FILE_ATTRIBUTES) {
+            continue;
+        }
+        FILE *fp = open_wide(path, L"w");
+        if (!fp) {
+            return 0;
+        }
+        int ok = write_game_fp(fp, rec);
+        fclose(fp);
+        if (!ok) {
+            return 0;
+        }
+        if (written && written_len > 0) {
+            wcsncpy(written, path, (size_t)written_len - 1);
+            written[written_len - 1] = 0;
+        }
+        return 1;
+    }
+    return 0;
+}
+
+int bs_games_import_hba1_w(const wchar_t *path, const wchar_t *dir) {
+    BsDatabase old;
+    if (!bs_db_load_w(&old, path) || old.n <= 0) {
+        return 0;
+    }
+    int imported = 0;
+    for (int i = 0; i < old.n; i++) {
+        if (bs_game_save_dir_w(&old.games[i], dir, NULL, 0)) {
+            imported++;
+        }
+    }
+    return imported;
+}
+#endif
 
 int bs_db_add(BsDatabase *db, const BsGameRecord *rec) {
     if (!db || !rec) {
@@ -171,7 +607,9 @@ int bs_db_add(BsDatabase *db, const BsGameRecord *rec) {
         memmove(&db->games[0], &db->games[1], sizeof(BsGameRecord) * (BS_DB_MAX - 1));
         db->n = BS_DB_MAX - 1;
     }
-    db->games[db->n++] = *rec;
+    db->games[db->n] = *rec;
+    normalize_record(&db->games[db->n]);
+    db->n++;
     return 1;
 }
 
@@ -234,6 +672,20 @@ int bs_layout_legal(const BsConfig *cfg, const BsLayout *layout) {
                     }
                 }
             }
+        }
+    }
+    return 1;
+}
+
+static int ship_fits_marks(const BsGameRecord *rec, const unsigned char *occ, int row, int col, int len, int vertical) {
+    int cells[6];
+    int n = bs_ship_cells(row, col, len, vertical, cells);
+    if (n != len) {
+        return 0;
+    }
+    for (int k = 0; k < n; k++) {
+        if (occ[cells[k]] || rec->enemy_mark[cells[k]] == BS_MARK_MISS) {
+            return 0;
         }
     }
     return 1;
@@ -302,6 +754,89 @@ static int random_layout(const BsConfig *cfg, BsLayout *layout) {
         }
     }
     return bs_layout_legal(cfg, layout);
+}
+
+static int complete_partial_enemy(const BsConfig *cfg, const BsGameRecord *rec, unsigned char *occ_out) {
+    BsConfig local = *cfg;
+    if (rec->n_ships > 0) {
+        local.n_ships = rec->n_ships;
+        for (int s = 0; s < rec->n_ships; s++) {
+            local.lengths[s] = rec->lengths[s] > 0 ? rec->lengths[s] : cfg->lengths[s];
+        }
+    }
+    unsigned char occ[BS_CELLS];
+    memset(occ, 0, sizeof(occ));
+    int used_len[BS_MAX_SHIPS];
+    memset(used_len, 0, sizeof(used_len));
+    for (int s = 0; s < rec->sunk_n; s++) {
+        int cells[6];
+        int n = bs_ship_cells(rec->sunk_row[s], rec->sunk_col[s], rec->sunk_len[s], rec->sunk_vertical[s], cells);
+        if (n != rec->sunk_len[s]) {
+            return 0;
+        }
+        for (int k = 0; k < n; k++) {
+            if (occ[cells[k]] || rec->enemy_mark[cells[k]] == BS_MARK_MISS) {
+                return 0;
+            }
+            occ[cells[k]] = 1;
+        }
+        int matched = 0;
+        for (int t = 0; t < local.n_ships; t++) {
+            if (!used_len[t] && local.lengths[t] == rec->sunk_len[s]) {
+                used_len[t] = 1;
+                matched = 1;
+                break;
+            }
+        }
+        if (!matched) {
+            return 0;
+        }
+    }
+    for (int attempt = 0; attempt < 80; attempt++) {
+        unsigned char trial[BS_CELLS];
+        memcpy(trial, occ, sizeof(trial));
+        int ok = 1;
+        for (int s = 0; s < local.n_ships && ok; s++) {
+            if (used_len[s]) {
+                continue;
+            }
+            int placed = 0;
+            for (int spin = 0; spin < 200 && !placed; spin++) {
+                int vertical = (int)(adv_next() & 1u);
+                int row = (int)(adv_next() % BS_SIZE);
+                int col = (int)(adv_next() % BS_SIZE);
+                if (!ship_fits_marks(rec, trial, row, col, local.lengths[s], vertical)) {
+                    continue;
+                }
+                int cells[6];
+                int n = bs_ship_cells(row, col, local.lengths[s], vertical, cells);
+                for (int k = 0; k < n; k++) {
+                    trial[cells[k]] = 1;
+                }
+                placed = 1;
+            }
+            if (!placed) {
+                ok = 0;
+            }
+        }
+        if (!ok) {
+            continue;
+        }
+        int covers = 1;
+        for (int i = 0; i < BS_CELLS; i++) {
+            if ((rec->enemy_mark[i] == BS_MARK_HIT || rec->enemy_mark[i] == BS_MARK_SUNK) && !trial[i]) {
+                covers = 0;
+            }
+            if (rec->enemy_mark[i] == BS_MARK_MISS && trial[i]) {
+                covers = 0;
+            }
+        }
+        if (covers) {
+            memcpy(occ_out, trial, BS_CELLS);
+            return 1;
+        }
+    }
+    return 0;
 }
 
 static const double OPEN_PRIOR[BS_CELLS] = {
@@ -383,7 +918,6 @@ static double simulate_prior(const BsConfig *cfg, const BsLayout *own, int sims,
         unsigned char enemy_occ[BS_CELLS];
         bs_layout_occupancy(&enemy, enemy_occ);
         int enemy_shots_needed = shots_to_clear(enemy_occ);
-        /* Player shoots first. A tie counts as the first player still being ahead. */
         if (enemy_shots_needed >= own_shots_needed) {
             wins++;
         }
@@ -391,6 +925,50 @@ static double simulate_prior(const BsConfig *cfg, const BsLayout *own, int sims,
     }
     if (wins_out) {
         *wins_out = wins;
+    }
+    if (played_out) {
+        *played_out = played;
+    }
+    return played > 0 ? (double)wins / (double)played : 0.5;
+}
+
+static int history_enemy_games(const BsDatabase *db) {
+    int n = 0;
+    if (!db) {
+        return 0;
+    }
+    for (int i = 0; i < db->n; i++) {
+        if (db->games[i].enemy_known || db->games[i].enemy_complete) {
+            n++;
+        }
+    }
+    return n;
+}
+
+static double simulate_history(const BsConfig *cfg, const BsDatabase *db, const BsLayout *own, int sims, int *played_out) {
+    unsigned char own_occ[BS_CELLS];
+    bs_layout_occupancy(own, own_occ);
+    int own_shots_needed = shots_to_clear(own_occ);
+    int wins = 0;
+    int played = 0;
+    int pool[BS_DB_MAX];
+    int pool_n = 0;
+    for (int i = 0; i < db->n; i++) {
+        if (db->games[i].enemy_known || db->games[i].enemy_complete) {
+            pool[pool_n++] = i;
+        }
+    }
+    for (int i = 0; i < sims && pool_n > 0; i++) {
+        const BsGameRecord *rec = &db->games[pool[adv_next() % (unsigned)pool_n]];
+        unsigned char enemy_occ[BS_CELLS];
+        if (!complete_partial_enemy(cfg, rec, enemy_occ)) {
+            continue;
+        }
+        int enemy_shots_needed = shots_to_clear(enemy_occ);
+        if (enemy_shots_needed >= own_shots_needed) {
+            wins++;
+        }
+        played++;
     }
     if (played_out) {
         *played_out = played;
@@ -413,6 +991,10 @@ int bs_enemy_history(const BsDatabase *db, double *prior, int *games_used) {
         memset(prior, 0, sizeof(double) * BS_CELLS);
     }
     int used = 0;
+    int observed[BS_CELLS];
+    int occupied[BS_CELLS];
+    memset(observed, 0, sizeof(observed));
+    memset(occupied, 0, sizeof(occupied));
     if (!db) {
         if (games_used) {
             *games_used = 0;
@@ -420,19 +1002,39 @@ int bs_enemy_history(const BsDatabase *db, double *prior, int *games_used) {
         return 0;
     }
     for (int g = 0; g < db->n; g++) {
-        if (!db->games[g].enemy_complete) {
+        const BsGameRecord *rec = &db->games[g];
+        if (!rec->enemy_known && !rec->enemy_complete) {
             continue;
         }
         used++;
-        if (prior) {
-            for (int i = 0; i < BS_CELLS; i++) {
-                prior[i] += db->games[g].enemy_occ[i] ? 1.0 : 0.0;
+        for (int i = 0; i < BS_CELLS; i++) {
+            unsigned char mark = rec->enemy_mark[i];
+            if (mark == BS_MARK_UNKNOWN && rec->enemy_complete) {
+                mark = rec->enemy_occ[i] ? BS_MARK_HIT : BS_MARK_MISS;
+            }
+            if (mark == BS_MARK_MISS) {
+                observed[i]++;
+            } else if (mark == BS_MARK_HIT || mark == BS_MARK_SUNK) {
+                observed[i]++;
+                occupied[i]++;
             }
         }
     }
     if (prior && used > 0) {
+        double sum = 0.0;
+        int seen = 0;
         for (int i = 0; i < BS_CELLS; i++) {
-            prior[i] /= (double)used;
+            if (observed[i] > 0) {
+                prior[i] = (double)occupied[i] / (double)observed[i];
+                sum += prior[i];
+                seen++;
+            }
+        }
+        double fallback = seen > 0 ? sum / (double)seen : 0.17;
+        for (int i = 0; i < BS_CELLS; i++) {
+            if (observed[i] <= 0) {
+                prior[i] = fallback;
+            }
         }
     }
     if (games_used) {
@@ -450,6 +1052,7 @@ int bs_recommend_opening(const BsConfig *cfg, const BsDatabase *db, unsigned see
     out->db_games = db ? db->n : 0;
     out->prior_sims = 16;
     out->candidates = 18;
+    out->enemy_records = history_enemy_games(db);
 
     BsOpeningPick best[24];
     int nbest = 0;
@@ -492,6 +1095,14 @@ int bs_recommend_opening(const BsConfig *cfg, const BsDatabase *db, unsigned see
             rate = (empirical * (double)similar_n + prior * 8.0) / ((double)similar_n + 8.0);
             used_history = 1;
         }
+        if (db && out->enemy_records > 0) {
+            int hist_played = 0;
+            double hist = simulate_history(cfg, db, &layout, 8, &hist_played);
+            if (hist_played > 0) {
+                rate = (rate * 8.0 + hist * (double)hist_played) / (8.0 + (double)hist_played);
+                used_history = 1;
+            }
+        }
         BsOpeningPick pick;
         memset(&pick, 0, sizeof(pick));
         pick.layout = layout;
@@ -505,6 +1116,7 @@ int bs_recommend_opening(const BsConfig *cfg, const BsDatabase *db, unsigned see
         pick.similar_n = similar_n;
         pick.similar_wins = similar_wins;
         pick.used_history = used_history;
+        pick.enemy_records = out->enemy_records;
         if (rate > best_rate + 1e-12) {
             best_rate = rate;
             best[0] = pick;
@@ -519,5 +1131,6 @@ int bs_recommend_opening(const BsConfig *cfg, const BsDatabase *db, unsigned see
     }
     *out = best[adv_next() % (unsigned)nbest];
     out->candidates = generated;
+    out->enemy_records = history_enemy_games(db);
     return 1;
 }

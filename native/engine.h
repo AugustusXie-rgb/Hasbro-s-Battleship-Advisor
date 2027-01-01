@@ -1,8 +1,10 @@
 #ifndef BATTLESHIP_ENGINE_H
 #define BATTLESHIP_ENGINE_H
 
-#ifdef _WIN32
+#if defined(_WIN32) && defined(HBA_BUILD)
 #define BS_API __declspec(dllexport)
+#elif defined(_WIN32) && !defined(HBA_STATIC)
+#define BS_API __declspec(dllimport)
 #else
 #define BS_API
 #endif

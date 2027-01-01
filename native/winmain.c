@@ -81,6 +81,7 @@ static int g_dialog_kind;
 static wchar_t g_dialog_title[160];
 static wchar_t g_dialog_text[2048];
 static int g_dialog_text_h;
+static int g_dialog_wrap_w;
 static int g_dialog_show_board;
 static BsLayout g_dialog_layout;
 static int g_dialog_cell;
@@ -149,6 +150,10 @@ static int g_drag_y;
 static BsDatabase g_db;
 static wchar_t g_db_path[MAX_PATH];
 static wchar_t g_db_dir[MAX_PATH];
+static wchar_t g_algo_path[MAX_PATH];
+static wchar_t g_last_game_path[MAX_PATH];
+
+int hba_bind_algorithm(const wchar_t *dll_path);
 static BsOpeningPick g_opening;
 static int g_opening_ready;
 static int g_own_ready;
@@ -435,7 +440,7 @@ static void analyze_now(void) {
     bs_enemy_history(&g_db, NULL, &hist_games);
     if (hist_games > 0 && strcmp(g_result.mode, "hunt") == 0) {
         swprintf(buf, 512,
-                 L"推荐下一步：%ls    最高命中率格：%ls\n模式：%ls    计算：%ls    布局数：%llu\n搜索推荐已结合本地 %d 局完整敌方布阵；格子数字仍是当前标注下的命中概率。",
+                 L"推荐下一步：%ls    最高命中率格：%ls\n模式：%ls    计算：%ls    布局数：%llu\n搜索推荐已结合本地 %d 局敌方记录，含未打完的败局；格子数字仍是当前命中概率。",
                  best, greedy, mode, how, (unsigned long long)g_result.configurations, hist_games);
     } else {
         swprintf(buf, 512, L"推荐下一步：%ls    最高命中率格：%ls\n模式：%ls    计算：%ls    布局数：%llu", best, greedy,
@@ -657,13 +662,20 @@ static int wrap_text(HDC hdc, const wchar_t *text, int width, int x, int y, int 
                 if (fit > remain) {
                     fit = remain;
                 }
+                while (fit > 1) {
+                    SIZE used;
+                    if (!GetTextExtentPoint32W(hdc, p + offset, fit, &used) || used.cx <= width) {
+                        break;
+                    }
+                    fit--;
+                }
                 if (fit < remain) {
                     int br = fit;
                     int limit = fit > 8 ? fit - 8 : 1;
                     for (int i = fit; i >= limit; i--) {
                         wchar_t ch = p[offset + i - 1];
                         if (ch == L' ' || ch == L'，' || ch == L'。' || ch == L'、' || ch == L'；' || ch == L'：' ||
-                            ch == L'”' || ch == L'）') {
+                            ch == L'”' || ch == L'）' || ch == L'\\' || ch == L'/' || ch == L'-') {
                             br = i;
                             break;
                         }
@@ -1868,7 +1880,8 @@ static LRESULT CALLBACK DialogProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lP
         SelectObject(hdc, g_font);
         TextOutW(hdc, scale_px(16), scale_px(14), g_dialog_title, (int)wcslen(g_dialog_title));
         g_wrap_unclipped = 1;
-        wrap_text(hdc, g_dialog_text, rc.right - scale_px(32), scale_px(16), scale_px(48), text_line_height(hdc), 1);
+        wrap_text(hdc, g_dialog_text, g_dialog_wrap_w > 40 ? g_dialog_wrap_w : rc.right - scale_px(48), scale_px(16),
+                  scale_px(48), text_line_height(hdc), 1);
         g_wrap_unclipped = 0;
         if (g_dialog_show_board) {
             draw_opening_board(hdc);
@@ -1935,7 +1948,7 @@ static int show_app_dialog(HWND owner, const wchar_t *title, const wchar_t *text
         max_client_h = 220;
     }
 
-    int client_w = scale_px(560);
+    int client_w = scale_px(640);
     g_dialog_label_w = scale_px(22);
     g_dialog_label_h = scale_px(20);
     g_dialog_cell = scale_px(28);
@@ -1953,7 +1966,14 @@ static int show_app_dialog(HWND owner, const wchar_t *title, const wchar_t *text
         client_w = max_client_w;
     }
     int text_w = client_w - scale_px(32);
-    int text_h = wrapped_text_height(owner, g_font, text, text_w) + 8;
+    /* Paint and measure with the same wrap width, and keep a right margin so a
+       long path cannot run into the dialog edge. */
+    int wrap_w = client_w - scale_px(48);
+    if (wrap_w < 80) {
+        wrap_w = 80;
+    }
+    g_dialog_wrap_w = wrap_w;
+    int text_h = wrapped_text_height(owner, g_font, text, wrap_w) + scale_px(16);
     if (text_h < 48) {
         text_h = 48;
     }
@@ -1988,7 +2008,7 @@ static int show_app_dialog(HWND owner, const wchar_t *title, const wchar_t *text
         if (g_dialog_board_x < scale_px(12)) {
             g_dialog_board_x = scale_px(12);
         }
-        g_dialog_board_y = scale_px(48) + text_h + scale_px(8);
+        g_dialog_board_y = scale_px(48) + text_h + scale_px(12);
         board_block = g_dialog_label_h + BS_SIZE * g_dialog_cell + scale_px(8) + g_dialog_legend_h + scale_px(8);
     }
 
@@ -2075,40 +2095,78 @@ static void show_help(HWND hwnd) {
              L"舰标盖住的格子按命中计算，不能改标注。把舰标拖回右侧会恢复原来的命中、未命中或未射击状态。\n\n"
              L"开局布阵和战绩库\n"
              L"“推荐开局布阵”每次从估计胜率最高的一批布局里随机给出一个，并用带行列标注的棋盘图显示。本地库为空时，胜率来自先验模拟，不是实测胜率。\n"
-             L"战绩库只存在本机：%ls\n\n"
+             L"胜局和败局都会各存成一个本地文件。败局即使没有完整敌方布阵，也会保存已记录的命中、未命中和已放下的击沉舰标。\n"
+             L"对局文件目录：%ls\n"
+             L"算法文件：%ls\n\n"
              L"为什么不采用纯贪心\n"
              L"每一步命中概率最高的格子，并不一定让整盘期望射击次数最少。推荐分数综合考虑当前命中概率、信息量、"
              L"命中后的追击与击沉确认，以及这一枪之后的估计剩余射击。红色越饱和，越建议作为下一步。",
-             g_db_path[0] ? g_db_path : L"（尚未确定路径）");
+             g_db_dir[0] ? g_db_dir : L"（尚未确定路径）", g_algo_path[0] ? g_algo_path : L"（尚未确定路径）");
     show_app_dialog(hwnd, L"说明：概率与推荐", text, 0);
+}
+
+static void exe_directory(wchar_t *dir, int dir_len) {
+    GetModuleFileNameW(NULL, dir, (DWORD)dir_len);
+    wchar_t *slash = wcsrchr(dir, L'\\');
+    if (slash) {
+        *slash = 0;
+    }
 }
 
 static void resolve_db_path(void) {
     wchar_t base[MAX_PATH];
-    DWORD n = GetEnvironmentVariableW(L"LOCALAPPDATA", base, MAX_PATH);
-    if (n == 0 || n >= MAX_PATH) {
-        GetModuleFileNameW(NULL, base, MAX_PATH);
-        wchar_t *slash = wcsrchr(base, L'\\');
-        if (slash) {
-            *slash = 0;
-        }
-        swprintf(g_db_dir, MAX_PATH, L"%ls", base);
-        swprintf(g_db_path, MAX_PATH, L"%ls\\HasbroBattleshipAdvisor-games.txt", base);
+    exe_directory(base, MAX_PATH);
+    swprintf(g_algo_path, MAX_PATH, L"%ls\\hba_algorithm.dll", base);
+    swprintf(g_db_path, MAX_PATH, L"%ls\\data", base);
+    swprintf(g_db_dir, MAX_PATH, L"%ls\\data\\games", base);
+}
+
+static int games_dir_empty(void) {
+    wchar_t pattern[MAX_PATH];
+    swprintf(pattern, MAX_PATH, L"%ls\\*.hbg", g_db_dir);
+    WIN32_FIND_DATAW fd;
+    HANDLE find = FindFirstFileW(pattern, &fd);
+    if (find == INVALID_HANDLE_VALUE) {
+        return 1;
+    }
+    FindClose(find);
+    return 0;
+}
+
+static void import_legacy_games(void) {
+    if (!games_dir_empty()) {
         return;
     }
-    swprintf(g_db_dir, MAX_PATH, L"%ls\\HasbroBattleshipAdvisor", base);
-    swprintf(g_db_path, MAX_PATH, L"%ls\\games.txt", g_db_dir);
+    wchar_t legacy[MAX_PATH];
+    wchar_t base[MAX_PATH];
+    DWORD n = GetEnvironmentVariableW(L"LOCALAPPDATA", base, MAX_PATH);
+    if (n > 0 && n < MAX_PATH) {
+        swprintf(legacy, MAX_PATH, L"%ls\\HasbroBattleshipAdvisor\\games.txt", base);
+        bs_games_import_hba1_w(legacy, g_db_dir);
+    }
+    if (!games_dir_empty()) {
+        return;
+    }
+    exe_directory(base, MAX_PATH);
+    swprintf(legacy, MAX_PATH, L"%ls\\HasbroBattleshipAdvisor-games.txt", base);
+    bs_games_import_hba1_w(legacy, g_db_dir);
 }
 
 static void load_database(void) {
     resolve_db_path();
+    CreateDirectoryW(g_db_path, NULL);
     CreateDirectoryW(g_db_dir, NULL);
-    bs_db_load_w(&g_db, g_db_path);
+    import_legacy_games();
+    bs_games_load_dir_w(&g_db, g_db_dir);
 }
 
-static int save_database(void) {
+static int save_game_file(const BsGameRecord *rec) {
+    CreateDirectoryW(g_db_path, NULL);
     CreateDirectoryW(g_db_dir, NULL);
-    return bs_db_store_w(&g_db, g_db_path);
+    if (!bs_game_save_dir_w(rec, g_db_dir, g_last_game_path, MAX_PATH)) {
+        return 0;
+    }
+    return bs_games_load_dir_w(&g_db, g_db_dir);
 }
 
 static void recommend_opening(HWND hwnd) {
@@ -2142,6 +2200,12 @@ static void recommend_opening(HWND hwnd) {
                  g_opening.prior_played, g_opening.prior_wins, g_opening.similar_n, g_opening.similar_wins,
                  g_opening.candidates);
     }
+    if (g_opening.enemy_records > 0) {
+        wchar_t extra[240];
+        swprintf(extra, 240, L"\n开局比较还参考了 %d 局敌方位置，其中包括没有完整布阵的败局。",
+                 g_opening.enemy_records);
+        wcsncat(text, extra, 1800 - wcslen(text) - 1);
+    }
     g_dialog_layout = g_opening.layout;
     g_dialog_show_board = 1;
     show_app_dialog(hwnd, L"推荐开局布阵", text, 0);
@@ -2160,7 +2224,9 @@ static void adopt_opening(HWND hwnd) {
 }
 
 static void save_finished_game(HWND hwnd) {
-    int ans = show_app_dialog(hwnd, L"保存本局", L"选择“是”表示本局获胜，选择“否”表示本局失败。战绩只写到本机数据库。", 1);
+    int ans = show_app_dialog(hwnd, L"保存本局",
+                             L"选择“是”表示本局获胜，选择“否”表示本局失败。失败也会保存已记录的命中、未命中和击沉位置。每个对局写成单独的本地文件。",
+                             1);
     if (ans != IDYES && ans != IDNO) {
         return;
     }
@@ -2168,38 +2234,60 @@ static void save_finished_game(HWND hwnd) {
     memset(&rec, 0, sizeof(rec));
     rec.win = ans == IDYES;
     rec.has_own = g_own_ready;
+    rec.n_ships = g_cfg.n_ships;
+    for (int s = 0; s < g_cfg.n_ships; s++) {
+        rec.lengths[s] = g_cfg.lengths[s];
+    }
     if (g_own_ready) {
         bs_layout_occupancy(&g_own_layout, rec.own_occ);
     }
     int placed = 0;
     int shots = 0;
+    int hits = 0;
+    int misses = 0;
     for (int i = 0; i < g_cfg.n_ships; i++) {
-        if (g_icon[i].placed) {
-            placed++;
-            int cells[6];
-            int n = icon_cells(i, g_icon[i].row, g_icon[i].col, g_icon[i].vertical, cells);
-            for (int k = 0; k < n; k++) {
-                rec.enemy_occ[cells[k]] = 1;
-            }
+        if (!g_icon[i].placed) {
+            continue;
         }
+        rec.sunk_len[placed] = g_cfg.lengths[i];
+        rec.sunk_row[placed] = g_icon[i].row;
+        rec.sunk_col[placed] = g_icon[i].col;
+        rec.sunk_vertical[placed] = g_icon[i].vertical;
+        placed++;
     }
+    rec.sunk_n = placed;
     rec.enemy_complete = placed == g_cfg.n_ships;
     for (int i = 0; i < BS_CELLS; i++) {
-        if (g_board.cells[i] != BS_UNKNOWN || g_cover[i] >= 0) {
+        int mark = g_board.cells[i];
+        if (g_cover[i] >= 0) {
+            mark = BS_SUNK;
+        }
+        rec.enemy_mark[i] = (unsigned char)mark;
+        if (mark == BS_HIT || mark == BS_SUNK) {
+            rec.enemy_occ[i] = 1;
+            hits++;
+        } else if (mark == BS_MISS) {
+            misses++;
+        }
+        if (mark != BS_UNKNOWN) {
             shots++;
+            rec.enemy_known = 1;
         }
     }
     rec.shots = shots;
-    if (!bs_db_add(&g_db, &rec) || !save_database()) {
-        show_app_dialog(hwnd, L"保存失败", L"无法写入本地战绩库。请确认该目录可写。", 0);
+    if (!save_game_file(&rec)) {
+        show_app_dialog(hwnd, L"保存失败", L"无法写入本地对局文件。请确认程序目录可写。", 0);
         return;
     }
     analyze_now();
-    wchar_t msg[512];
-    swprintf(msg, 512, L"已保存。本地库现有 %d 局。\n文件：%ls\n%ls\n%ls", g_db.n, g_db_path,
-             rec.has_own ? L"已记录我方布阵，可用于以后的开局胜率。" : L"本局没有采用开局布阵，因此不更新开局胜率。",
-             rec.enemy_complete ? L"已记录完整敌方布阵，搜索推荐会参考这些格子的出现频率。"
-                                : L"敌方舰标未全部放下，本局不计入敌方布阵统计。");
+    wchar_t msg[900];
+    swprintf(msg, 900,
+             L"已保存本局%ls。本地现有 %d 局。\n文件：\n%ls\n%ls\n已记录命中 %d 格、未命中 %d 格、击沉舰标 %d 艘。\n%ls",
+             rec.win ? L"胜利" : L"失败", g_db.n, g_last_game_path,
+             rec.has_own ? L"已记录我方布阵，可用于以后的开局比较。" : L"本局没有采用开局布阵，因此这局不更新我方布阵胜负。",
+             hits, misses, placed,
+             rec.enemy_complete ? L"五艘敌舰都已放下，这是完整敌方布阵。"
+                                : L"敌方布阵还不完整，但已记录的位置会用于以后的射击推荐和开局比较。");
     show_app_dialog(hwnd, L"战绩已保存", msg, 0);
     InvalidateRect(hwnd, NULL, FALSE);
 }
@@ -2778,6 +2866,12 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE prev, PWSTR cmd, int show) {
     INITCOMMONCONTROLSEX icc = {sizeof(icc), ICC_STANDARD_CLASSES};
     InitCommonControlsEx(&icc);
 
+    resolve_db_path();
+    if (!hba_bind_algorithm(g_algo_path)) {
+        MessageBoxW(NULL, L"找不到可用的算法文件 hba_algorithm.dll。请用安装程序把程序、算法文件和对局目录放在一起。",
+                    L"Hasbro Battleship 战术辅助", MB_OK | MB_ICONERROR);
+        return 1;
+    }
     bs_default_config(&g_cfg);
     g_cfg.time_budget_ms = 350;
     g_cfg.sample_count = 28000;

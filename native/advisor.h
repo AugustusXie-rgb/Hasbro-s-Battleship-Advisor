@@ -5,12 +5,23 @@
 
 #ifdef _WIN32
 #include <wchar.h>
+#endif
+#if defined(_WIN32) && defined(HBA_BUILD)
 #define BS_API __declspec(dllexport)
+#elif defined(_WIN32) && !defined(HBA_STATIC)
+#define BS_API __declspec(dllimport)
 #else
 #define BS_API
 #endif
 
 #define BS_DB_MAX 400
+#define HBA_ALGORITHM_API 2
+
+/* Enemy cell marks stored in a game file. Same values as BsBoard cells. */
+#define BS_MARK_UNKNOWN 0
+#define BS_MARK_MISS 1
+#define BS_MARK_HIT 2
+#define BS_MARK_SUNK 3
 
 typedef struct {
     int n_ships;
@@ -25,8 +36,17 @@ typedef struct {
     int shots;
     int has_own;
     int enemy_complete;
+    int enemy_known; /* 1 if any hit, miss, or sunk cell was recorded */
+    int n_ships;
+    int lengths[BS_MAX_SHIPS];
     unsigned char own_occ[BS_CELLS];
     unsigned char enemy_occ[BS_CELLS];
+    unsigned char enemy_mark[BS_CELLS];
+    int sunk_n;
+    int sunk_len[BS_MAX_SHIPS];
+    int sunk_row[BS_MAX_SHIPS];
+    int sunk_col[BS_MAX_SHIPS];
+    int sunk_vertical[BS_MAX_SHIPS];
 } BsGameRecord;
 
 typedef struct {
@@ -46,14 +66,24 @@ typedef struct {
     int similar_n;
     int similar_wins;
     int used_history;
+    int enemy_records;
 } BsOpeningPick;
 
+BS_API int hba_algorithm_api(void);
 BS_API void bs_db_clear(BsDatabase *db);
 BS_API int bs_db_load(BsDatabase *db, const char *path);
 BS_API int bs_db_store(const BsDatabase *db, const char *path);
+BS_API int bs_game_read(BsGameRecord *rec, const char *path);
+BS_API int bs_game_write(const BsGameRecord *rec, const char *path);
+BS_API int bs_games_load_dir(BsDatabase *db, const char *dir);
+BS_API int bs_game_save_dir(const BsGameRecord *rec, const char *dir, char *written, int written_len);
+BS_API int bs_games_import_hba1(BsDatabase *db, const char *path, const char *dir);
 #ifdef _WIN32
 BS_API int bs_db_load_w(BsDatabase *db, const wchar_t *path);
 BS_API int bs_db_store_w(const BsDatabase *db, const wchar_t *path);
+BS_API int bs_games_load_dir_w(BsDatabase *db, const wchar_t *dir);
+BS_API int bs_game_save_dir_w(const BsGameRecord *rec, const wchar_t *dir, wchar_t *written, int written_len);
+BS_API int bs_games_import_hba1_w(const wchar_t *path, const wchar_t *dir);
 #endif
 BS_API int bs_db_add(BsDatabase *db, const BsGameRecord *rec);
 BS_API int bs_layout_legal(const BsConfig *cfg, const BsLayout *layout);
