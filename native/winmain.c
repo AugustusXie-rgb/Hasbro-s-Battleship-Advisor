@@ -32,7 +32,7 @@
 #define MAX_UNDO 256
 #define SIDE_W 368
 #define MIN_CELL 26
-#define MAX_CELL 68
+#define MAX_CELL 140
 
 static const wchar_t *SHIP_NAMES[5] = {
     L"航空母舰(5)", L"战列舰(4)", L"驱逐舰(3)", L"潜艇(3)", L"巡逻艇(2)"};
@@ -54,6 +54,7 @@ typedef struct {
     int status_h;
     int help_h;
     int text_w;
+    int note_y;
 } Layout;
 
 static HWND g_hwnd;
@@ -97,10 +98,140 @@ static int g_menu_cell = -1;
 static int g_laying_out;
 static int g_footer_h;
 static Layout g_layout;
+static int g_ui_scale = 100;
+static int g_font_scale;
+static int g_side_w = SIDE_W;
+static int g_margin = 16;
+static int g_title_h = 40;
+static int g_label_w = 28;
+static int g_label_h = 22;
+static int g_gap = 18;
+static int g_head_h = 220;
+static int g_font_px = 18;
+static int g_font_small_px = 15;
+static int g_font_title_px = 24;
+static int g_side_stretch;
 
 static void layout_controls(HWND hwnd);
 
 static int cell_at(int row, int col) { return row * BS_SIZE + col; }
+
+static int scale_px(int v) {
+    int n = (v * g_ui_scale + 50) / 100;
+    return n < 1 ? 1 : n;
+}
+
+static int choose_ui_scale(int client_w, int client_h) {
+    int scale_w = client_w * 100 / 1240;
+    int scale_h = client_h * 100 / 760;
+    int scale = scale_w < scale_h ? scale_w : scale_h;
+    if (scale < 100) {
+        scale = 100;
+    }
+    if (scale > 190) {
+        scale = 190;
+    }
+    return scale;
+}
+
+static void apply_font(HWND hwnd, HFONT font) {
+    if (hwnd && font) {
+        SendMessageW(hwnd, WM_SETFONT, (WPARAM)font, TRUE);
+    }
+}
+
+static void refresh_control_fonts(void) {
+    apply_font(g_btn_miss, g_font);
+    apply_font(g_btn_hit, g_font);
+    apply_font(g_btn_sunk, g_font);
+    apply_font(g_btn_clear, g_font);
+    apply_font(g_btn_undo, g_font);
+    apply_font(g_btn_new, g_font);
+    apply_font(g_btn_help, g_font);
+    apply_font(g_btn_recalc, g_font);
+    apply_font(g_btn_apply, g_font);
+    apply_font(g_fleet_label, g_font);
+    for (int i = 0; i < 5; i++) {
+        apply_font(g_fleet_edit[i], g_font);
+    }
+    apply_font(g_touch, g_font);
+    apply_font(g_announce, g_font);
+    apply_font(g_status, g_font);
+    apply_font(g_note, g_font_small);
+    apply_font(g_help, g_font_small);
+}
+
+static void ensure_ui_fonts(int scale) {
+    if (scale == g_font_scale && g_font && g_font_small && g_font_title) {
+        return;
+    }
+    int font_px = (18 * scale + 50) / 100;
+    int small_px = (15 * scale + 50) / 100;
+    int title_px = (24 * scale + 50) / 100;
+    if (font_px < 18) {
+        font_px = 18;
+    }
+    if (small_px < 15) {
+        small_px = 15;
+    }
+    if (title_px < 24) {
+        title_px = 24;
+    }
+    HFONT font = CreateFontW(-font_px, 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0,
+                             L"Microsoft YaHei");
+    HFONT small = CreateFontW(-small_px, 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0,
+                              L"Microsoft YaHei");
+    HFONT title = CreateFontW(-title_px, 0, 0, 0, FW_SEMIBOLD, 0, 0, 0, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0,
+                              L"Microsoft YaHei");
+    if (!font || !small || !title) {
+        if (font) {
+            DeleteObject(font);
+        }
+        if (small) {
+            DeleteObject(small);
+        }
+        if (title) {
+            DeleteObject(title);
+        }
+        return;
+    }
+    if (g_font) {
+        DeleteObject(g_font);
+    }
+    if (g_font_small) {
+        DeleteObject(g_font_small);
+    }
+    if (g_font_title) {
+        DeleteObject(g_font_title);
+    }
+    g_font = font;
+    g_font_small = small;
+    g_font_title = title;
+    g_font_px = font_px;
+    g_font_small_px = small_px;
+    g_font_title_px = title_px;
+    g_font_scale = scale;
+    refresh_control_fonts();
+}
+
+static void update_scale_metrics(void) {
+    g_margin = scale_px(16);
+    g_title_h = scale_px(40);
+    if (g_title_h < g_font_title_px + scale_px(12)) {
+        g_title_h = g_font_title_px + scale_px(12);
+    }
+    g_label_w = scale_px(28);
+    g_label_h = scale_px(22);
+    if (g_label_h < g_font_small_px + scale_px(6)) {
+        g_label_h = g_font_small_px + scale_px(6);
+    }
+    g_gap = scale_px(18);
+    g_head_h = scale_px(220);
+    int head_need = scale_px(26) + 5 * scale_px(22) + scale_px(8) + 3 * scale_px(22) + scale_px(12);
+    if (g_head_h < head_need) {
+        g_head_h = head_need;
+    }
+}
 
 static int clamp_int(int v, int lo, int hi) {
     if (v < lo) {
@@ -418,6 +549,17 @@ static int wrapped_text_height(HWND hwnd, HFONT font, const wchar_t *text, int w
     return h < 24 ? 24 : h;
 }
 
+static int side_controls_height(int note_h) {
+    int btn_h = scale_px(28);
+    int check_h = g_font_px + scale_px(8);
+    int row = btn_h + scale_px(6);
+    int label_h = g_font_px + scale_px(6);
+    int controls = row + row + btn_h + scale_px(12) + label_h + scale_px(6) + btn_h + scale_px(8) + check_h +
+                   scale_px(4) + check_h + scale_px(8) + note_h;
+    int minimum = scale_px(216) + note_h;
+    return controls > minimum ? controls : minimum;
+}
+
 static void compute_layout(HWND hwnd) {
     RECT rc;
     GetClientRect(hwnd, &rc);
@@ -430,11 +572,12 @@ static void compute_layout(HWND hwnd) {
         client_h = 1;
     }
 
-    int margin = 16;
-    int title_h = 40;
-    int label = 22;
-    int gap = 18;
-    int text_w = client_w - 32;
+    g_ui_scale = choose_ui_scale(client_w, client_h);
+    ensure_ui_fonts(g_ui_scale);
+    update_scale_metrics();
+
+    int margin = g_margin;
+    int text_w = client_w - margin * 2;
     if (text_w < 180) {
         text_w = 180;
     }
@@ -452,18 +595,20 @@ static void compute_layout(HWND hwnd) {
     }
     int status_h = wrapped_text_height(hwnd, g_font, status_text, text_w);
     int help_h = wrapped_text_height(hwnd, g_font_small, help_text, text_w);
-    int note_h = wrapped_text_height(hwnd, g_font_small, note_text, SIDE_W - 18);
-    int side_needed = 220 + 216 + note_h + 8;
+    int min_side = scale_px(SIDE_W);
+    int note_w = min_side - scale_px(18);
+    int note_h = wrapped_text_height(hwnd, g_font_small, note_text, note_w);
+    int side_needed = g_head_h + side_controls_height(note_h) + scale_px(8);
     g_layout.status_h = status_h;
     g_layout.help_h = help_h;
     g_layout.text_w = text_w;
 
-    int board_y = margin + title_h + label;
-    int reserved_below = 14 + status_h + 4 + help_h + margin;
-    int min_two_col = margin * 2 + 28 + MIN_CELL * 10 + gap + SIDE_W;
+    int board_y = margin + g_title_h + g_label_h;
+    int reserved_below = scale_px(14) + status_h + scale_px(4) + help_h + margin;
+    int min_two_col = margin * 2 + g_label_w + MIN_CELL * 10 + g_gap + min_side;
     int stacked = client_w < min_two_col;
-    int cell_by_w = stacked ? (client_w - margin * 2 - 28) / 10
-                            : (client_w - margin * 2 - 28 - gap - SIDE_W) / 10;
+    int cell_by_w = stacked ? (client_w - margin * 2 - g_label_w) / 10
+                            : (client_w - margin * 2 - g_label_w - g_gap - min_side) / 10;
     int cell_by_h = (client_h - board_y - reserved_below) / 10;
     int cell = cell_by_w < cell_by_h ? cell_by_w : cell_by_h;
     cell = clamp_int(cell, MIN_CELL, MAX_CELL);
@@ -476,19 +621,30 @@ static void compute_layout(HWND hwnd) {
     int block_bottom = 0;
     for (;;) {
         board_px = cell * 10;
-        board_x = margin + 28;
+        board_x = margin + g_label_w;
         if (stacked) {
             side_x = margin;
-            side_y = board_y + board_px + 16;
+            side_y = board_y + board_px + scale_px(16);
+            g_side_w = client_w - margin * 2;
+            if (g_side_w < min_side) {
+                g_side_w = min_side;
+            }
             used_w = client_w;
             if (board_x + board_px + margin > used_w) {
                 used_w = board_x + board_px + margin;
             }
+            if (side_x + g_side_w + margin > used_w) {
+                used_w = side_x + g_side_w + margin;
+            }
             block_bottom = side_y + side_needed;
         } else {
-            side_x = board_x + board_px + gap;
+            side_x = board_x + board_px + g_gap;
             side_y = board_y;
-            used_w = side_x + SIDE_W + margin;
+            g_side_w = client_w - margin - side_x;
+            if (g_side_w < min_side) {
+                g_side_w = min_side;
+            }
+            used_w = side_x + g_side_w + margin;
             int board_bottom = board_y + board_px;
             int side_bottom = side_y + side_needed;
             block_bottom = board_bottom > side_bottom ? board_bottom : side_bottom;
@@ -499,15 +655,32 @@ static void compute_layout(HWND hwnd) {
         }
         cell--;
     }
-    if (!stacked && client_w > used_w) {
-        int shift = (client_w - used_w) / 2;
-        board_x += shift;
-        side_x += shift;
-    } else if (stacked && client_w > board_px + 28 + margin * 2) {
-        board_x = margin + 28 + (client_w - (margin * 2 + 28 + board_px)) / 2;
-        side_x = margin + (client_w - margin * 2 - SIDE_W) / 2;
-        if (side_x < margin) {
-            side_x = margin;
+    note_w = g_side_w - scale_px(18);
+    if (note_w < 80) {
+        note_w = 80;
+    }
+    note_h = wrapped_text_height(hwnd, g_font_small, note_text, note_w);
+    side_needed = g_head_h + side_controls_height(note_h) + scale_px(8);
+    if (stacked) {
+        block_bottom = side_y + side_needed;
+    } else {
+        int board_bottom = board_y + board_px;
+        int side_bottom = side_y + side_needed;
+        block_bottom = board_bottom > side_bottom ? board_bottom : side_bottom;
+    }
+    g_side_stretch = 0;
+    if (!stacked) {
+        int natural = g_head_h + side_controls_height(note_h) + scale_px(8);
+        if (board_px > natural) {
+            g_side_stretch = board_px - natural;
+        }
+    }
+    if (stacked && client_w > board_px + g_label_w + margin * 2) {
+        board_x = margin + g_label_w + (client_w - (margin * 2 + g_label_w + board_px)) / 2;
+        side_x = margin;
+        g_side_w = client_w - margin * 2;
+        if (g_side_w < min_side) {
+            g_side_w = min_side;
         }
     }
 
@@ -516,8 +689,9 @@ static void compute_layout(HWND hwnd) {
     g_layout.board_y = board_y;
     g_layout.side_x = side_x;
     g_layout.side_y = side_y;
-    g_layout.status_y = block_bottom + 14;
-    g_layout.help_y = g_layout.status_y + status_h + 4;
+    g_layout.note_y = side_y + g_head_h + side_controls_height(note_h) - note_h;
+    g_layout.status_y = block_bottom + scale_px(14);
+    g_layout.help_y = g_layout.status_y + status_h + scale_px(4);
     g_layout.content_w = used_w > client_w ? used_w : client_w;
     g_layout.content_h = g_layout.help_y + help_h + margin;
     g_footer_h = 0;
@@ -532,13 +706,13 @@ static void compute_layout(HWND hwnd) {
         g_layout.help_y += extra;
         g_layout.content_h = client_h;
     } else {
-        int footer = 8 + status_h + 4 + help_h + 10;
-        if (footer < client_h - 72) {
+        int footer = scale_px(8) + status_h + scale_px(4) + help_h + scale_px(10);
+        if (footer < client_h - scale_px(72)) {
             /* Keep the recommendation fully visible; scroll the board and controls above it. */
             g_footer_h = footer;
-            g_layout.status_y = client_h - footer + 8;
-            g_layout.help_y = g_layout.status_y + status_h + 4;
-            g_layout.content_h = block_bottom + 12;
+            g_layout.status_y = client_h - footer + scale_px(8);
+            g_layout.help_y = g_layout.status_y + status_h + scale_px(4);
+            g_layout.content_h = block_bottom + scale_px(12);
         }
     }
 }
@@ -594,43 +768,85 @@ static void layout_controls(HWND hwnd) {
     update_scrollbars(hwnd);
 
     int x = g_layout.side_x;
-    int y = g_layout.side_y + 220;
-    int bw = 112;
-    int bh = 28;
-    place(g_btn_miss, x, y, bw, bh);
-    place(g_btn_hit, x + 120, y, bw, bh);
-    place(g_btn_sunk, x + 240, y, bw, bh);
-    place(g_btn_clear, x, y + 34, 80, bh);
-    place(g_btn_undo, x + 86, y + 34, 80, bh);
-    place(g_btn_new, x + 172, y + 34, 80, bh);
-    place(g_btn_help, x + 258, y + 34, 80, bh);
-    place(g_btn_recalc, x, y + 68, 80, bh);
-
-    place(g_fleet_label, x, y + 108, 90, 22);
-    for (int i = 0; i < 5; i++) {
-        place(g_fleet_edit[i], x + i * 36, y + 132, 32, 28);
+    int stretch = g_side_stretch > 0 ? g_side_stretch : 0;
+    int gap_extra = stretch / 6;
+    int stretch_left = stretch - gap_extra * 5;
+    int y = g_layout.side_y + g_head_h + gap_extra;
+    int gap_b = scale_px(8);
+    int bh = scale_px(28);
+    int row = bh + scale_px(6) + gap_extra;
+    int bw = (g_side_w - gap_b * 2) / 3;
+    if (bw < scale_px(96)) {
+        bw = scale_px(96);
     }
-    place(g_btn_apply, x + 190, y + 132, 96, 28);
-    place(g_touch, x, y + 166, 340, 22);
-    place(g_announce, x, y + 190, 340, 22);
+    place(g_btn_miss, x, y, bw, bh);
+    place(g_btn_hit, x + bw + gap_b, y, bw, bh);
+    place(g_btn_sunk, x + (bw + gap_b) * 2, y, g_side_w - (bw + gap_b) * 2, bh);
+    int bw2 = (g_side_w - gap_b * 3) / 4;
+    if (bw2 < scale_px(72)) {
+        bw2 = scale_px(72);
+    }
+    place(g_btn_clear, x, y + row, bw2, bh);
+    place(g_btn_undo, x + bw2 + gap_b, y + row, bw2, bh);
+    place(g_btn_new, x + (bw2 + gap_b) * 2, y + row, bw2, bh);
+    place(g_btn_help, x + (bw2 + gap_b) * 3, y + row, g_side_w - (bw2 + gap_b) * 3, bh);
+    place(g_btn_recalc, x, y + row * 2, bw2, bh);
+
+    int fleet_y = y + row * 2 + bh + scale_px(12) + gap_extra;
+    int edit_w = scale_px(32);
+    int edit_h = bh;
+    int edit_step = scale_px(36);
+    int label_h = g_font_px + scale_px(6);
+    place(g_fleet_label, x, fleet_y, scale_px(120), label_h);
+    int edit_y = fleet_y + label_h + scale_px(6);
+    for (int i = 0; i < 5; i++) {
+        place(g_fleet_edit[i], x + i * edit_step, edit_y, edit_w, edit_h);
+    }
+    int apply_x = x + 5 * edit_step + scale_px(10);
+    int apply_w = scale_px(96);
+    if (apply_x + apply_w > x + g_side_w) {
+        apply_w = x + g_side_w - apply_x;
+    }
+    if (apply_w < scale_px(72)) {
+        apply_w = scale_px(72);
+    }
+    place(g_btn_apply, apply_x, edit_y, apply_w, edit_h);
+    int check_h = g_font_px + scale_px(8);
+    int check_w = g_side_w - scale_px(4);
+    int check_y = edit_y + edit_h + scale_px(8) + gap_extra;
+    place(g_touch, x, check_y, check_w, check_h);
+    place(g_announce, x, check_y + check_h + scale_px(4), check_w, check_h);
     wchar_t note_text[256] = L"";
     if (g_note) {
         GetWindowTextW(g_note, note_text, 256);
     }
-    int note_w = SIDE_W - 18;
+    int note_w = g_side_w - scale_px(8);
+    if (note_w < 80) {
+        note_w = 80;
+    }
     int note_h = wrapped_text_height(hwnd, g_font_small, note_text, note_w);
-    place(g_note, x, y + 216, note_w, note_h);
+    g_layout.note_y = check_y + check_h + scale_px(4) + check_h + scale_px(8) + stretch_left;
+    place(g_note, x, g_layout.note_y, note_w, note_h);
 
     int status_w = g_layout.text_w > 0 ? g_layout.text_w : 180;
     int status_h = g_layout.status_h > 0 ? g_layout.status_h : 48;
     int help_h = g_layout.help_h > 0 ? g_layout.help_h : 56;
-    place(g_status, 16, g_layout.status_y, status_w, status_h);
-    place(g_help, 16, g_layout.help_y, status_w, help_h);
+    place(g_status, g_margin, g_layout.status_y, status_w, status_h);
+    place(g_help, g_margin, g_layout.help_y, status_w, help_h);
 
     if (g_font_cell) {
         DeleteObject(g_font_cell);
     }
-    int font_px = g_layout.cell >= 40 ? 18 : (g_layout.cell >= 32 ? 15 : 13);
+    int font_px = g_layout.cell * 38 / 100;
+    if (font_px < 13) {
+        font_px = 13;
+    }
+    if (font_px > g_layout.cell - 10) {
+        font_px = g_layout.cell - 10;
+    }
+    if (font_px < 12) {
+        font_px = 12;
+    }
     g_font_cell = CreateFontW(-font_px, 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0,
                               L"Microsoft YaHei");
     g_laying_out = 0;
@@ -650,22 +866,25 @@ static void paint_wrapped_control(HDC hdc, HWND ctrl, HFONT font, int x, int y, 
 }
 
 static void draw_note(HDC hdc) {
-    int note_w = SIDE_W - 18;
-    paint_wrapped_control(hdc, g_note, g_font_small, g_layout.side_x, g_layout.side_y + 220 + 216, note_w,
-                          RGB(40, 40, 40));
+    int note_w = g_side_w - scale_px(8);
+    if (note_w < 80) {
+        note_w = 80;
+    }
+    int note_y = g_layout.note_y > 0 ? g_layout.note_y : g_layout.side_y + g_head_h + scale_px(216);
+    paint_wrapped_control(hdc, g_note, g_font_small, g_layout.side_x, note_y, note_w, RGB(40, 40, 40));
 }
 
 static void draw_status_block(HDC hdc, int client_w) {
     int text_w = g_layout.text_w > 0 ? g_layout.text_w : 180;
     if (g_footer_h > 0) {
-        text_w = client_w - 32;
+        text_w = client_w - g_margin * 2;
         if (text_w < 180) {
             text_w = 180;
         }
         g_paint_footer = 1;
     }
-    paint_wrapped_control(hdc, g_status, g_font, 16, g_layout.status_y, text_w, RGB(20, 20, 20));
-    paint_wrapped_control(hdc, g_help, g_font_small, 16, g_layout.help_y, text_w, RGB(40, 40, 40));
+    paint_wrapped_control(hdc, g_status, g_font, g_margin, g_layout.status_y, text_w, RGB(20, 20, 20));
+    paint_wrapped_control(hdc, g_help, g_font_small, g_margin, g_layout.help_y, text_w, RGB(40, 40, 40));
     g_paint_footer = 0;
 }
 
@@ -679,7 +898,7 @@ static void draw_title(HDC hdc, int client_w) {
     fonts[0] = g_font_title;
     fonts[1] = g_font;
     fonts[2] = g_font_small;
-    int max_w = client_w - 32;
+    int max_w = client_w - g_margin * 2;
     if (max_w < 48) {
         max_w = 48;
     }
@@ -701,7 +920,7 @@ static void draw_title(HDC hdc, int client_w) {
     }
     SelectObject(hdc, chosen_font);
     SetTextColor(hdc, RGB(40, 40, 40));
-    RECT box = {16, 6, client_w - 16, 46};
+    RECT box = {g_margin, scale_px(4), client_w - g_margin, g_margin + g_title_h};
     if (box.right < box.left + 8) {
         box.right = box.left + 8;
     }
@@ -722,7 +941,7 @@ static void draw_board(HDC hdc) {
     for (int c = 0; c < 10; c++) {
         wchar_t lab[4];
         swprintf(lab, 4, L"%d", c + 1);
-        RECT box = {g_layout.board_x + c * cell, g_layout.board_y - 20, g_layout.board_x + (c + 1) * cell,
+        RECT box = {g_layout.board_x + c * cell, g_layout.board_y - g_label_h, g_layout.board_x + (c + 1) * cell,
                     g_layout.board_y};
         if (fully_in_view(box.left, box.top, box.right - box.left, box.bottom - box.top)) {
             DrawTextW(hdc, lab, -1, &box, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
@@ -730,7 +949,7 @@ static void draw_board(HDC hdc) {
     }
     for (int r = 0; r < 10; r++) {
         wchar_t lab[2] = {(wchar_t)(L'A' + r), 0};
-        RECT box = {g_layout.board_x - 26, g_layout.board_y + r * cell, g_layout.board_x - 2,
+        RECT box = {g_layout.board_x - g_label_w, g_layout.board_y + r * cell, g_layout.board_x - scale_px(2),
                     g_layout.board_y + (r + 1) * cell};
         if (fully_in_view(box.left, box.top, box.right - box.left, box.bottom - box.top)) {
             DrawTextW(hdc, lab, -1, &box, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
@@ -799,32 +1018,37 @@ static void draw_side(HDC hdc) {
     SetTextColor(hdc, RGB(30, 30, 30));
     int x = g_layout.side_x;
     int y = g_layout.side_y;
-    if (fully_in_view(x, y, SIDE_W - 18, 24)) {
+    int line_h = scale_px(22);
+    int text_w = g_side_w - scale_px(8);
+    if (text_w < 80) {
+        text_w = 80;
+    }
+    if (fully_in_view(x, y, text_w, line_h)) {
         TextOutW(hdc, x, y, L"剩余舰队", 4);
     }
-    y += 26;
+    y += scale_px(26);
     for (int i = 0; i < g_cfg.n_ships; i++) {
         wchar_t line[64];
         int sunk = (g_board.sunk_mask >> i) & 1;
         const wchar_t *name = i < 5 ? SHIP_NAMES[i] : L"自定义舰";
         swprintf(line, 64, L"%ls  长%d  %ls", name, g_cfg.lengths[i], sunk ? L"已击沉" : L"仍在");
         SetTextColor(hdc, sunk ? RGB(140, 140, 140) : RGB(30, 30, 30));
-        if (fully_in_view(x, y, SIDE_W - 18, 22)) {
+        if (fully_in_view(x, y, text_w, line_h)) {
             TextOutW(hdc, x, y, line, (int)wcslen(line));
         }
-        y += 22;
+        y += line_h;
     }
     SetTextColor(hdc, RGB(30, 30, 30));
-    y += 8;
-    if (fully_in_view(x, y, SIDE_W - 18, 22)) {
+    y += scale_px(8);
+    if (fully_in_view(x, y, text_w, line_h)) {
         TextOutW(hdc, x, y, L"格子数字 = 命中概率(%)", 14);
     }
-    y += 22;
-    if (fully_in_view(x, y, SIDE_W - 18, 22)) {
+    y += line_h;
+    if (fully_in_view(x, y, text_w, line_h)) {
         TextOutW(hdc, x, y, L"红色越深 = 越推荐下一步", 14);
     }
-    y += 22;
-    if (fully_in_view(x, y, SIDE_W - 18, 22)) {
+    y += line_h;
+    if (fully_in_view(x, y, text_w, line_h)) {
         TextOutW(hdc, x, y, L"推荐看整盘期望，不只看当前最高概率", 18);
     }
 }
@@ -847,8 +1071,8 @@ static LRESULT CALLBACK DialogProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lP
         SetBkMode(hdc, TRANSPARENT);
         SetTextColor(hdc, RGB(30, 30, 30));
         SelectObject(hdc, g_font);
-        TextOutW(hdc, 16, 14, g_dialog_title, (int)wcslen(g_dialog_title));
-        wrap_text(hdc, g_dialog_text, rc.right - 32, 16, 48, text_line_height(hdc), 1);
+        TextOutW(hdc, scale_px(16), scale_px(14), g_dialog_title, (int)wcslen(g_dialog_title));
+        wrap_text(hdc, g_dialog_text, rc.right - scale_px(32), scale_px(16), scale_px(48), text_line_height(hdc), 1);
         EndPaint(hwnd, &ps);
         return 0;
     }
@@ -896,7 +1120,7 @@ static int show_app_dialog(HWND owner, const wchar_t *title, const wchar_t *text
         registered = 1;
     }
 
-    int client_w = 560;
+    int client_w = scale_px(560);
     int text_w = client_w - 36;
     int text_h = wrapped_text_height(owner, g_font, text, text_w) + 8;
     if (text_h < 48) {
@@ -907,7 +1131,7 @@ static int show_app_dialog(HWND owner, const wchar_t *title, const wchar_t *text
     wcsncpy(g_dialog_text, text ? text : L"", 2047);
     g_dialog_text[2047] = 0;
     g_dialog_text_h = text_h;
-    int client_h = 16 + 32 + text_h + 16 + 36 + 16;
+    int client_h = scale_px(16) + scale_px(32) + text_h + scale_px(16) + scale_px(36) + scale_px(16);
     RECT work;
     SystemParametersInfoW(SPI_GETWORKAREA, 0, &work, 0);
     int max_client_h = (work.bottom - work.top) - 40;
@@ -919,7 +1143,7 @@ static int show_app_dialog(HWND owner, const wchar_t *title, const wchar_t *text
         if (text_h < 80) {
             text_h = 80;
         }
-        client_h = 16 + 32 + text_h + 16 + 36 + 16;
+        client_h = scale_px(16) + scale_px(32) + text_h + scale_px(16) + scale_px(36) + scale_px(16);
     }
 
     RECT frame = {0, 0, client_w, client_h};
@@ -950,20 +1174,24 @@ static int show_app_dialog(HWND owner, const wchar_t *title, const wchar_t *text
     g_dialog = CreateWindowExW(WS_EX_DLGMODALFRAME | WS_EX_TOPMOST, L"BattleshipDialog", title,
                                WS_POPUP | WS_BORDER, x, y, width, height, owner, NULL, GetModuleHandleW(NULL), NULL);
 
-    int btn_y = client_h - 16 - 32;
+    int btn_h = scale_px(30);
+    int btn_y = client_h - scale_px(16) - btn_h;
     if (kind) {
-        HWND yes = CreateWindowW(L"BUTTON", L"是", WS_CHILD | WS_VISIBLE | BS_DEFPUSHBUTTON, client_w - 280, btn_y, 80,
-                                 30, g_dialog, (HMENU)(INT_PTR)DLG_YES, GetModuleHandleW(NULL), NULL);
-        HWND no = CreateWindowW(L"BUTTON", L"否", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, client_w - 190, btn_y, 80, 30,
-                                g_dialog, (HMENU)(INT_PTR)DLG_NO, GetModuleHandleW(NULL), NULL);
-        HWND cancel = CreateWindowW(L"BUTTON", L"取消", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, client_w - 100, btn_y,
-                                    80, 30, g_dialog, (HMENU)(INT_PTR)DLG_CANCEL, GetModuleHandleW(NULL), NULL);
+        int btn_w = scale_px(80);
+        HWND yes = CreateWindowW(L"BUTTON", L"是", WS_CHILD | WS_VISIBLE | BS_DEFPUSHBUTTON, client_w - scale_px(280),
+                                 btn_y, btn_w, btn_h, g_dialog, (HMENU)(INT_PTR)DLG_YES, GetModuleHandleW(NULL), NULL);
+        HWND no = CreateWindowW(L"BUTTON", L"否", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, client_w - scale_px(190), btn_y,
+                                btn_w, btn_h, g_dialog, (HMENU)(INT_PTR)DLG_NO, GetModuleHandleW(NULL), NULL);
+        HWND cancel = CreateWindowW(L"BUTTON", L"取消", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, client_w - scale_px(100),
+                                    btn_y, btn_w, btn_h, g_dialog, (HMENU)(INT_PTR)DLG_CANCEL, GetModuleHandleW(NULL),
+                                    NULL);
         SendMessageW(yes, WM_SETFONT, (WPARAM)g_font, TRUE);
         SendMessageW(no, WM_SETFONT, (WPARAM)g_font, TRUE);
         SendMessageW(cancel, WM_SETFONT, (WPARAM)g_font, TRUE);
     } else {
-        HWND ok = CreateWindowW(L"BUTTON", L"确定", WS_CHILD | WS_VISIBLE | BS_DEFPUSHBUTTON, client_w - 116, btn_y, 88,
-                                30, g_dialog, (HMENU)(INT_PTR)DLG_OK, GetModuleHandleW(NULL), NULL);
+        HWND ok = CreateWindowW(L"BUTTON", L"确定", WS_CHILD | WS_VISIBLE | BS_DEFPUSHBUTTON, client_w - scale_px(116),
+                                btn_y, scale_px(88), btn_h, g_dialog, (HMENU)(INT_PTR)DLG_OK, GetModuleHandleW(NULL),
+                                NULL);
         SendMessageW(ok, WM_SETFONT, (WPARAM)g_font, TRUE);
     }
 
@@ -1070,7 +1298,7 @@ static void create_controls(HWND hwnd) {
     g_help = CreateWindowW(
         L"STATIC",
         L"右键格子打开菜单：命中、未命中、未确认、击沉。每次标注后自动重算概率和推荐。"
-        L"格子数字是命中概率。红色越饱和越建议下一步。窗口可缩放或最大化；内容放不下时会出现滚动条",
+        L"格子数字是命中概率。红色越饱和越建议下一步。窗口可缩放或最大化；放不下时会出现滚动条。",
         WS_CHILD, 0, 0, 10, 10, hwnd, NULL, GetModuleHandleW(NULL), NULL);
     SendMessageW(g_help, WM_SETFONT, (WPARAM)g_font_small, TRUE);
 }
@@ -1156,7 +1384,8 @@ static void show_cell_menu(HWND hwnd, int cell, int screen_x, int screen_y) {
     }
     SelectObject(measure, old_font);
     ReleaseDC(hwnd, measure);
-    int height = 148;
+    int row_h = scale_px(34);
+    int height = scale_px(12) + row_h * 4;
     RECT work;
     SystemParametersInfoW(SPI_GETWORKAREA, 0, &work, 0);
     if (screen_x + width > work.right - 4) {
@@ -1175,9 +1404,9 @@ static void show_cell_menu(HWND hwnd, int cell, int screen_x, int screen_y) {
                               WS_POPUP | WS_BORDER, screen_x, screen_y, width, height, hwnd, NULL,
                               GetModuleHandleW(NULL), NULL);
     for (int i = 0; i < 4; i++) {
-        HWND btn = CreateWindowW(L"BUTTON", labels[i], WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON | BS_LEFT, 6,
-                                 6 + i * 34, width - 14, 30, g_popup, (HMENU)(INT_PTR)ids[i],
-                                 GetModuleHandleW(NULL), NULL);
+        HWND btn = CreateWindowW(L"BUTTON", labels[i], WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON | BS_LEFT, scale_px(6),
+                                 scale_px(6) + i * row_h, width - scale_px(14), scale_px(30), g_popup,
+                                 (HMENU)(INT_PTR)ids[i], GetModuleHandleW(NULL), NULL);
         SendMessageW(btn, WM_SETFONT, (WPARAM)g_font, TRUE);
     }
     ShowWindow(g_popup, SW_SHOW);
