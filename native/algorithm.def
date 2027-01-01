@@ -25,3 +25,5 @@ EXPORTS
     bs_layout_occupancy
     bs_recommend_opening
     bs_enemy_history
+    bs_history_detail
+    bs_apply_history

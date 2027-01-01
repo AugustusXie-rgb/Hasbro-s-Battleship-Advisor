@@ -20,7 +20,7 @@ int hba_bind_algorithm(const wchar_t *dll_path) {
         return 0;
     }
     int (*api)(void) = (int (*)(void))need_proc("hba_algorithm_api");
-    if (!api || api() < 2) {
+    if (!api || api() < 3) {
         FreeLibrary(g_algo);
         g_algo = NULL;
         return 0;
@@ -77,6 +77,20 @@ int bs_enemy_history(const BsDatabase *db, double *prior, int *games_used) {
     int (*fn)(const BsDatabase *, double *, int *) =
         (int (*)(const BsDatabase *, double *, int *))need_proc("bs_enemy_history");
     return fn ? fn(db, prior, games_used) : 0;
+}
+
+int bs_history_detail(const BsDatabase *db, double *prior, int *samples, int *games_used) {
+    int (*fn)(const BsDatabase *, double *, int *, int *) =
+        (int (*)(const BsDatabase *, double *, int *, int *))need_proc("bs_history_detail");
+    return fn ? fn(db, prior, samples, games_used) : 0;
+}
+
+void bs_apply_history(const BsDatabase *db, const BsBoard *board, BsResult *result) {
+    void (*fn)(const BsDatabase *, const BsBoard *, BsResult *) =
+        (void (*)(const BsDatabase *, const BsBoard *, BsResult *))need_proc("bs_apply_history");
+    if (fn) {
+        fn(db, board, result);
+    }
 }
 
 int bs_recommend_opening(const BsConfig *cfg, const BsDatabase *db, unsigned seed, BsOpeningPick *out) {

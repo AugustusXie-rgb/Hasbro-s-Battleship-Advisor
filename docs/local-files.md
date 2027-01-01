@@ -38,6 +38,9 @@ enemy-complete 0
 enemy-board ..mhs...
 sunk 1
 sunk-ship 0 2 6 6 0
+steps 2
+step 4 4 1
+step 4 5 0
 ```
 
 字段：
@@ -52,6 +55,8 @@ sunk-ship 0 2 6 6 0
 - `enemy-board`：100 个字符。`.` 未知，`m` 未命中，`h` 命中但尚未用舰标确认击沉，`s` 已被放下的舰标盖住。
 - `sunk`：已放下的敌方舰标数量。
 - `sunk-ship`：`序号 舰长 行 列 竖放`。行和列从 0 开始，A1 是 `0 0`。`竖放` 为 `1` 表示竖放。
+- `steps`：本局按顺序记下的射击步数。旧文件没有这一段时，仍按棋盘上的命中和未命中统计。
+- `step`：`行 列 命中`。行和列从 0 开始。`命中` 为 `1` 表示这一步命中，为 `0` 表示未命中。
 
 败局也必须写出当时已经知道的敌方位置。不能因为 `enemy-complete` 为 `0` 就丢掉这一局。
 
@@ -65,18 +70,18 @@ sunk-ship 0 2 6 6 0
 int hba_algorithm_api(void);
 ```
 
-当前返回 `2`。以后的程序只要这个返回值仍大于或等于它所需要的版本，就可以加载并调用同一组函数。
+当前返回 `3`。以后的程序只要这个返回值仍大于或等于它所需要的版本，就可以加载并调用同一组函数。
 
 稳定导出：
 
 - `bs_default_config`、`bs_clear_board`、`bs_analyze`
 - `bs_ship_cells`、`bs_cells_overlap`、`bs_layout_occupancy`、`bs_layout_legal`
-- `bs_enemy_history`、`bs_recommend_opening`
+- `bs_enemy_history`、`bs_history_detail`、`bs_apply_history`、`bs_recommend_opening`
 - `bs_games_load_dir_w`、`bs_game_save_dir_w`、`bs_games_import_hba1_w`
 - `bs_game_read`、`bs_game_write`
 
-`bs_enemy_history` 读取已保存对局中的命中、未命中和击沉格，包括败局。格子上显示的数字仍是当前这一局的命中概率；历史频率只参与搜索阶段的推荐排序。
+`bs_enemy_history` 和 `bs_history_detail` 读取已保存对局中每一步的格子和命中结果。旧文件没有逐步记录时，仍读取棋盘上的命中、未命中和击沉格，包括败局。某个坐标至少被射击两次，并且历史命中率明显低于已观察格子的平均命中率时，`bs_apply_history` 会降低这一格的推荐分数。格子上显示的数字仍是当前这一局的命中概率。
 
-`bs_recommend_opening` 会使用已保存的胜负，以及这些对局里已经知道的敌方位置。未知格会按该局记录补成与命中、未命中、已放下舰标一致的布局，再参与开局比较。
+`bs_recommend_opening` 会使用已保存的胜负，以及这些对局里已经知道的敌方位置和逐步射击记录。未知格会按该局记录补成与命中、未命中、已放下舰标一致的布局，再参与开局比较。历史命中率明显偏低的格子，会降低被先搜索到的机会，己方舰放在这些格子上会得到额外考虑。
 
 替换算法时，保持上述函数名和 `HBA-GAME 1` 文件格式，然后只更换 `hba_algorithm.dll`。

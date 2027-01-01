@@ -247,7 +247,7 @@ int main(void) {
     bs_enemy_history(&loaded, enemy_prior, &used);
     expect(used == 1 && enemy_prior[cell(4, 4)] > 0.9, "complete enemy layout updates shot history");
 
-    expect(hba_algorithm_api() == 2, "algorithm api version stays 2");
+    expect(hba_algorithm_api() == 3, "algorithm api version stays 3");
     BsGameRecord loss;
     memset(&loss, 0, sizeof(loss));
     loss.win = 0;
@@ -284,9 +284,114 @@ int main(void) {
     bs_enemy_history(&partial, partial_prior, &partial_used);
     expect(partial_used == 1 && partial_prior[cell(1, 1)] > 0.9, "partial loss updates shot history");
     expect(partial_prior[cell(1, 2)] < 0.1, "recorded miss lowers that cell in shot history");
+    loss.shot_n = 2;
+    loss.shot_cell[0] = cell(1, 1);
+    loss.shot_hit[0] = 1;
+    loss.shot_cell[1] = cell(1, 2);
+    loss.shot_hit[1] = 0;
+    expect(bs_game_write(&loss, written), "shot steps rewrite the lost game");
+    BsGameRecord stepped;
+    expect(bs_game_read(&stepped, written) && stepped.shot_n == 2 && stepped.shot_cell[0] == cell(1, 1) &&
+               stepped.shot_hit[0] == 1 && stepped.shot_cell[1] == cell(1, 2) && stepped.shot_hit[1] == 0,
+           "saved game keeps each shot cell and whether it hit");
+    BsDatabase cold_db;
+    bs_db_clear(&cold_db);
+    for (int g = 0; g < 3; g++) {
+        BsGameRecord cold = loss;
+        cold.shot_n = 2;
+        cold.shot_cell[0] = cell(0, 0);
+        cold.shot_hit[0] = 0;
+        cold.shot_cell[1] = cell(4, 4);
+        cold.shot_hit[1] = 1;
+        cold.enemy_mark[cell(0, 0)] = BS_MARK_MISS;
+        cold.enemy_mark[cell(4, 4)] = BS_MARK_HIT;
+        expect(bs_db_add(&cold_db, &cold), "cold-cell game can be stored");
+    }
+    double cold_rate[BS_CELLS];
+    int cold_samples[BS_CELLS];
+    int cold_games = 0;
+    bs_history_detail(&cold_db, cold_rate, cold_samples, &cold_games);
+    expect(cold_games == 3 && cold_samples[cell(0, 0)] == 3 && cold_rate[cell(0, 0)] < 0.05,
+           "repeated misses make that coordinate history hit rate low");
+    BsResult cold_result;
+    BsBoard cold_board;
+    bs_clear_board(&cold_board);
+    expect(bs_analyze(&cfg, &cold_board, &cold_result), "empty board still analyzes before history");
+    double cold_score_before = cold_result.rec_score[cell(0, 0)];
+    double hot_score_before = cold_result.rec_score[cell(4, 4)];
+    bs_apply_history(&cold_db, &cold_board, &cold_result);
+    expect(cold_result.rec_score[cell(0, 0)] < cold_score_before &&
+               cold_result.rec_score[cell(0, 0)] < cold_result.rec_score[cell(4, 4)] &&
+               cold_result.best_cell != cell(0, 0),
+           "clearly low history hit rate lowers that shot recommendation");
+    (void)hot_score_before;
     BsOpeningPick loss_pick;
     expect(bs_recommend_opening(&open_cfg, &partial, 19u, &loss_pick), "opening recommendation uses a partial loss");
     expect(loss_pick.enemy_records == 1, "opening recommendation counts the partial loss");
+    expect(loss_pick.used_history, "opening recommendation uses the partial loss history");
+
+    int even_even = 0;
+    for (int seed = 1; seed <= 12; seed++) {
+        BsOpeningPick spread;
+        expect(bs_recommend_opening(&open_cfg, &cold_db, (unsigned)seed * 13u, &spread), "history opening layout builds");
+        unsigned char occ[BS_CELLS];
+        bs_layout_occupancy(&spread.layout, occ);
+        for (int r = 0; r < BS_SIZE; r += 2) {
+            for (int c = 0; c < BS_SIZE; c += 2) {
+                even_even += occ[cell(r, c)] ? 1 : 0;
+            }
+        }
+    }
+    expect(even_even > 0, "opening layouts can occupy cells that history marked");
+
+    BsDatabase empty_open;
+    BsDatabase corner_db;
+    bs_db_clear(&empty_open);
+    bs_db_clear(&corner_db);
+    int corner_cells[8] = {cell(0, 0), cell(0, 1), cell(1, 0), cell(0, 9),
+                           cell(9, 0), cell(9, 9), cell(9, 8), cell(8, 9)};
+    for (int g = 0; g < 4; g++) {
+        BsGameRecord corner;
+        memset(&corner, 0, sizeof(corner));
+        corner.enemy_known = 1;
+        corner.n_ships = 5;
+        corner.lengths[0] = 5;
+        corner.lengths[1] = 4;
+        corner.lengths[2] = 3;
+        corner.lengths[3] = 3;
+        corner.lengths[4] = 2;
+        corner.shot_n = 9;
+        for (int i = 0; i < 8; i++) {
+            corner.shot_cell[i] = corner_cells[i];
+            corner.shot_hit[i] = 0;
+            corner.enemy_mark[corner_cells[i]] = BS_MARK_MISS;
+        }
+        corner.shot_cell[8] = cell(4, 4);
+        corner.shot_hit[8] = 1;
+        corner.enemy_mark[cell(4, 4)] = BS_MARK_HIT;
+        expect(bs_db_add(&corner_db, &corner), "corner-miss game can be stored");
+    }
+    int plain_cold = 0;
+    int hist_cold = 0;
+    int hist_used = 0;
+    for (int seed = 1; seed <= 20; seed++) {
+        BsOpeningPick plain_pick;
+        BsOpeningPick hist_pick_cold;
+        expect(bs_recommend_opening(&open_cfg, &empty_open, (unsigned)seed * 17u, &plain_pick), "plain opening layout builds");
+        expect(bs_recommend_opening(&open_cfg, &corner_db, (unsigned)seed * 17u, &hist_pick_cold),
+               "cold-history opening layout builds");
+        unsigned char plain_occ[BS_CELLS];
+        unsigned char hist_occ[BS_CELLS];
+        bs_layout_occupancy(&plain_pick.layout, plain_occ);
+        bs_layout_occupancy(&hist_pick_cold.layout, hist_occ);
+        for (int i = 0; i < 8; i++) {
+            plain_cold += plain_occ[corner_cells[i]];
+            hist_cold += hist_occ[corner_cells[i]];
+        }
+        hist_used += hist_pick_cold.used_history ? 1 : 0;
+    }
+    expect(hist_used == 20, "opening recommendation records that cold-cell history was used");
+    expect(hist_cold > plain_cold, "clearly low history hit rate changes opening layout choice");
 
     if (failures) {
         fprintf(stderr, "%d tests failed\n", failures);

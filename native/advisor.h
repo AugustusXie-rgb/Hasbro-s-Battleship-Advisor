@@ -15,7 +15,7 @@
 #endif
 
 #define BS_DB_MAX 400
-#define HBA_ALGORITHM_API 2
+#define HBA_ALGORITHM_API 3
 
 /* Enemy cell marks stored in a game file. Same values as BsBoard cells. */
 #define BS_MARK_UNKNOWN 0
@@ -47,6 +47,9 @@ typedef struct {
     int sunk_row[BS_MAX_SHIPS];
     int sunk_col[BS_MAX_SHIPS];
     int sunk_vertical[BS_MAX_SHIPS];
+    int shot_n;
+    int shot_cell[BS_CELLS];
+    unsigned char shot_hit[BS_CELLS];
 } BsGameRecord;
 
 typedef struct {
@@ -90,5 +93,7 @@ BS_API int bs_layout_legal(const BsConfig *cfg, const BsLayout *layout);
 BS_API void bs_layout_occupancy(const BsLayout *layout, unsigned char *occ);
 BS_API int bs_recommend_opening(const BsConfig *cfg, const BsDatabase *db, unsigned seed, BsOpeningPick *out);
 BS_API int bs_enemy_history(const BsDatabase *db, double *prior, int *games_used);
+BS_API int bs_history_detail(const BsDatabase *db, double *prior, int *samples, int *games_used);
+BS_API void bs_apply_history(const BsDatabase *db, const BsBoard *board, BsResult *result);
 
 #endif

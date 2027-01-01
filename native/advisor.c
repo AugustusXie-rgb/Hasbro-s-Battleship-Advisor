@@ -14,10 +14,18 @@
 #endif
 
 static unsigned adv_rng = 1;
+static unsigned char g_cold_cell[BS_CELLS];
 
 static unsigned adv_next(void) {
+    /* The low bit of this LCG alternates, and 10 is even, so row = next % 10
+       kept the same parity as that bit. Mixing before % and & 1 lets ships
+       land on every cell, including the ones a recorded hit can sit on. */
     adv_rng = adv_rng * 1664525u + 1013904223u;
-    return adv_rng;
+    unsigned x = adv_rng;
+    x ^= x >> 16;
+    x *= 2246822519u;
+    x ^= x >> 13;
+    return x;
 }
 
 int hba_algorithm_api(void) {
@@ -76,6 +84,19 @@ static void normalize_record(BsGameRecord *rec) {
     if (rec->sunk_n > BS_MAX_SHIPS) {
         rec->sunk_n = BS_MAX_SHIPS;
     }
+    if (rec->shot_n < 0) {
+        rec->shot_n = 0;
+    }
+    if (rec->shot_n > BS_CELLS) {
+        rec->shot_n = BS_CELLS;
+    }
+    for (int i = 0; i < rec->shot_n; i++) {
+        if (rec->shot_cell[i] < 0 || rec->shot_cell[i] >= BS_CELLS) {
+            rec->shot_cell[i] = 0;
+            rec->shot_hit[i] = 0;
+        }
+        rec->shot_hit[i] = rec->shot_hit[i] ? 1 : 0;
+    }
 }
 
 static int parse_hba1_line(const char *line, BsGameRecord *rec) {
@@ -105,6 +126,7 @@ static int read_game_fp(FILE *fp, BsGameRecord *rec) {
         return 0;
     }
     int saw_board = 0;
+    int shot_read = 0;
     while (fgets(line, sizeof(line), fp)) {
         if (strncmp(line, "result ", 7) == 0) {
             rec->win = strstr(line, "win") != NULL;
@@ -176,8 +198,21 @@ static int read_game_fp(FILE *fp, BsGameRecord *rec) {
                     rec->sunk_n = index + 1;
                 }
             }
+        } else if (strncmp(line, "steps ", 6) == 0) {
+            rec->shot_n = atoi(line + 6);
+        } else if (strncmp(line, "step ", 5) == 0) {
+            int row = 0;
+            int col = 0;
+            int hit = 0;
+            if (sscanf(line, "step %d %d %d", &row, &col, &hit) == 3 && shot_read < BS_CELLS && row >= 0 &&
+                row < BS_SIZE && col >= 0 && col < BS_SIZE) {
+                rec->shot_cell[shot_read] = row * BS_SIZE + col;
+                rec->shot_hit[shot_read] = hit ? 1 : 0;
+                shot_read++;
+            }
         }
     }
+    rec->shot_n = shot_read;
     if (!saw_board && rec->enemy_known) {
         return 0;
     }
@@ -225,6 +260,11 @@ static int write_game_fp(FILE *fp, const BsGameRecord *src) {
     for (int s = 0; s < rec.sunk_n; s++) {
         fprintf(fp, "sunk-ship %d %d %d %d %d\n", s, rec.sunk_len[s], rec.sunk_row[s], rec.sunk_col[s],
                 rec.sunk_vertical[s]);
+    }
+    fprintf(fp, "steps %d\n", rec.shot_n);
+    for (int s = 0; s < rec.shot_n; s++) {
+        int cell = rec.shot_cell[s];
+        fprintf(fp, "step %d %d %d\n", cell / BS_SIZE, cell % BS_SIZE, rec.shot_hit[s] ? 1 : 0);
     }
     return 1;
 }
@@ -831,6 +871,83 @@ static int place_spaced_once(const BsConfig *cfg, BsLayout *layout, int allow_to
     return bs_layout_legal(cfg, layout);
 }
 
+static int cold_layout(const BsConfig *cfg, BsLayout *layout) {
+    int cold[BS_CELLS];
+    int cold_n = 0;
+    for (int i = 0; i < BS_CELLS; i++) {
+        if (g_cold_cell[i]) {
+            cold[cold_n++] = i;
+        }
+    }
+    if (cold_n <= 0) {
+        return 0;
+    }
+    memset(layout, 0, sizeof(*layout));
+    layout->n_ships = cfg->n_ships;
+    unsigned char occ[BS_CELLS];
+    memset(occ, 0, sizeof(occ));
+    for (int s = 0; s < cfg->n_ships; s++) {
+        layout->lengths[s] = cfg->lengths[s];
+        int placed = 0;
+        for (int attempt = 0; attempt < 500 && !placed; attempt++) {
+            int target = cold[adv_next() % (unsigned)cold_n];
+            int vertical = (int)(adv_next() & 1u);
+            int len = cfg->lengths[s];
+            int row = target / BS_SIZE;
+            int col = target % BS_SIZE;
+            if (!vertical) {
+                col -= (int)(adv_next() % (unsigned)len);
+                if (col < 0) {
+                    col = 0;
+                }
+                if (col + len > BS_SIZE) {
+                    col = BS_SIZE - len;
+                }
+            } else {
+                row -= (int)(adv_next() % (unsigned)len);
+                if (row < 0) {
+                    row = 0;
+                }
+                if (row + len > BS_SIZE) {
+                    row = BS_SIZE - len;
+                }
+            }
+            int cells[6];
+            int n = bs_ship_cells(row, col, len, vertical, cells);
+            if (n != len) {
+                continue;
+            }
+            int overlap = 0;
+            int covers = 0;
+            for (int k = 0; k < n; k++) {
+                if (occ[cells[k]]) {
+                    overlap = 1;
+                }
+                if (cells[k] == target) {
+                    covers = 1;
+                }
+            }
+            if (overlap || !covers) {
+                continue;
+            }
+            if (placement_touches(occ, cells, n) && attempt < 420) {
+                continue;
+            }
+            layout->row[s] = row;
+            layout->col[s] = col;
+            layout->vertical[s] = vertical;
+            for (int k = 0; k < n; k++) {
+                occ[cells[k]] = 1;
+            }
+            placed = 1;
+        }
+        if (!placed) {
+            return 0;
+        }
+    }
+    return bs_layout_legal(cfg, layout);
+}
+
 static int spaced_layout(const BsConfig *cfg, BsLayout *layout) {
     for (int round = 0; round < 10; round++) {
         if (place_spaced_once(cfg, layout, 0) && layout_touch_edges(layout) == 0) {
@@ -841,6 +958,61 @@ static int spaced_layout(const BsConfig *cfg, BsLayout *layout) {
         return 0;
     }
     return place_spaced_once(cfg, layout, 1);
+}
+
+static int place_marked_ship(const BsGameRecord *rec, unsigned char *trial, int len, int cover) {
+    for (int spin = 0; spin < 240; spin++) {
+        int vertical = (int)(adv_next() & 1u);
+        int row = (int)(adv_next() % BS_SIZE);
+        int col = (int)(adv_next() % BS_SIZE);
+        if (cover >= 0 && spin < 160) {
+            int hr = cover / BS_SIZE;
+            int hc = cover % BS_SIZE;
+            vertical = spin & 1;
+            if (!vertical) {
+                int slack = len > 1 ? (int)(adv_next() % (unsigned)len) : 0;
+                row = hr;
+                col = hc - slack;
+                if (col < 0) {
+                    col = 0;
+                }
+                if (col + len > BS_SIZE) {
+                    col = BS_SIZE - len;
+                }
+            } else {
+                int slack = len > 1 ? (int)(adv_next() % (unsigned)len) : 0;
+                col = hc;
+                row = hr - slack;
+                if (row < 0) {
+                    row = 0;
+                }
+                if (row + len > BS_SIZE) {
+                    row = BS_SIZE - len;
+                }
+            }
+        }
+        if (!ship_fits_marks(rec, trial, row, col, len, vertical)) {
+            continue;
+        }
+        int cells[6];
+        int n = bs_ship_cells(row, col, len, vertical, cells);
+        if (cover >= 0) {
+            int hit = 0;
+            for (int k = 0; k < n; k++) {
+                if (cells[k] == cover) {
+                    hit = 1;
+                }
+            }
+            if (!hit) {
+                continue;
+            }
+        }
+        for (int k = 0; k < n; k++) {
+            trial[cells[k]] = 1;
+        }
+        return 1;
+    }
+    return 0;
 }
 
 static int complete_partial_enemy(const BsConfig *cfg, const BsGameRecord *rec, unsigned char *occ_out) {
@@ -881,28 +1053,36 @@ static int complete_partial_enemy(const BsConfig *cfg, const BsGameRecord *rec, 
     }
     for (int attempt = 0; attempt < 80; attempt++) {
         unsigned char trial[BS_CELLS];
+        int taken[BS_MAX_SHIPS];
         memcpy(trial, occ, sizeof(trial));
+        memcpy(taken, used_len, sizeof(taken));
         int ok = 1;
-        for (int s = 0; s < local.n_ships && ok; s++) {
-            if (used_len[s]) {
+        for (int i = 0; i < BS_CELLS && ok; i++) {
+            if (trial[i] || (rec->enemy_mark[i] != BS_MARK_HIT && rec->enemy_mark[i] != BS_MARK_SUNK)) {
                 continue;
             }
             int placed = 0;
-            for (int spin = 0; spin < 200 && !placed; spin++) {
-                int vertical = (int)(adv_next() & 1u);
-                int row = (int)(adv_next() % BS_SIZE);
-                int col = (int)(adv_next() % BS_SIZE);
-                if (!ship_fits_marks(rec, trial, row, col, local.lengths[s], vertical)) {
+            for (int s = 0; s < local.n_ships && !placed; s++) {
+                if (taken[s]) {
                     continue;
                 }
-                int cells[6];
-                int n = bs_ship_cells(row, col, local.lengths[s], vertical, cells);
-                for (int k = 0; k < n; k++) {
-                    trial[cells[k]] = 1;
+                unsigned char next[BS_CELLS];
+                memcpy(next, trial, sizeof(next));
+                if (place_marked_ship(rec, next, local.lengths[s], i)) {
+                    memcpy(trial, next, sizeof(trial));
+                    taken[s] = 1;
+                    placed = 1;
                 }
-                placed = 1;
             }
-            if (!placed) {
+            if (!placed || !trial[i]) {
+                ok = 0;
+            }
+        }
+        for (int s = 0; s < local.n_ships && ok; s++) {
+            if (taken[s]) {
+                continue;
+            }
+            if (!place_marked_ship(rec, trial, local.lengths[s], -1)) {
                 ok = 0;
             }
         }
@@ -926,6 +1106,8 @@ static int complete_partial_enemy(const BsConfig *cfg, const BsGameRecord *rec, 
     return 0;
 }
 
+static double g_hunt_prior[BS_CELLS];
+static int g_hunt_prior_ready;
 static const double OPEN_PRIOR[BS_CELLS] = {
     0.080, 0.115, 0.143, 0.159, 0.167, 0.167, 0.159, 0.143, 0.115, 0.080, 0.115, 0.143, 0.166, 0.178,
     0.184, 0.184, 0.178, 0.166, 0.143, 0.115, 0.143, 0.166, 0.184, 0.194, 0.199, 0.199, 0.194, 0.184,
@@ -978,9 +1160,10 @@ static int turns_to_clear(const unsigned char *occ) {
         }
         if (pick < 0) {
             double best = -1.0;
+            const double *prior = g_hunt_prior_ready ? g_hunt_prior : OPEN_PRIOR;
             for (int i = 0; i < BS_CELLS; i++) {
-                if (!shot[i] && OPEN_PRIOR[i] > best) {
-                    best = OPEN_PRIOR[i];
+                if (!shot[i] && prior[i] > best) {
+                    best = prior[i];
                     pick = i;
                 }
             }
@@ -1044,7 +1227,7 @@ static double simulate_prior(const BsConfig *cfg, const BsLayout *own, int sims,
         unsigned char enemy_occ[BS_CELLS];
         bs_layout_occupancy(&enemy, enemy_occ);
         int enemy_turns_needed = turns_to_clear(enemy_occ);
-        if (enemy_turns_needed >= own_turns_needed) {
+        if (own_turns_needed >= enemy_turns_needed) {
             wins++;
         }
         played++;
@@ -1091,7 +1274,7 @@ static double simulate_history(const BsConfig *cfg, const BsDatabase *db, const 
             continue;
         }
         int enemy_turns_needed = turns_to_clear(enemy_occ);
-        if (enemy_turns_needed >= own_turns_needed) {
+        if (own_turns_needed >= enemy_turns_needed) {
             wins++;
         }
         played++;
@@ -1112,61 +1295,190 @@ static int occ_overlap(const unsigned char *a, const unsigned char *b) {
     return n;
 }
 
-int bs_enemy_history(const BsDatabase *db, double *prior, int *games_used) {
-    if (prior) {
-        memset(prior, 0, sizeof(double) * BS_CELLS);
-    }
+static void count_history(const BsDatabase *db, int *observed, int *occupied, int *used_out) {
     int used = 0;
-    int observed[BS_CELLS];
-    int occupied[BS_CELLS];
-    memset(observed, 0, sizeof(observed));
-    memset(occupied, 0, sizeof(occupied));
+    memset(observed, 0, sizeof(int) * BS_CELLS);
+    memset(occupied, 0, sizeof(int) * BS_CELLS);
     if (!db) {
-        if (games_used) {
-            *games_used = 0;
+        if (used_out) {
+            *used_out = 0;
         }
-        return 0;
+        return;
     }
     for (int g = 0; g < db->n; g++) {
         const BsGameRecord *rec = &db->games[g];
-        if (!rec->enemy_known && !rec->enemy_complete) {
-            continue;
+        unsigned char seen[BS_CELLS];
+        memset(seen, 0, sizeof(seen));
+        int any = 0;
+        for (int s = 0; s < rec->shot_n && s < BS_CELLS; s++) {
+            int cell = rec->shot_cell[s];
+            if (cell < 0 || cell >= BS_CELLS || seen[cell]) {
+                continue;
+            }
+            seen[cell] = 1;
+            observed[cell]++;
+            if (rec->shot_hit[s]) {
+                occupied[cell]++;
+            }
+            any = 1;
         }
-        used++;
         for (int i = 0; i < BS_CELLS; i++) {
+            if (seen[i]) {
+                continue;
+            }
             unsigned char mark = rec->enemy_mark[i];
             if (mark == BS_MARK_UNKNOWN && rec->enemy_complete) {
                 mark = rec->enemy_occ[i] ? BS_MARK_HIT : BS_MARK_MISS;
             }
             if (mark == BS_MARK_MISS) {
                 observed[i]++;
+                any = 1;
             } else if (mark == BS_MARK_HIT || mark == BS_MARK_SUNK) {
                 observed[i]++;
                 occupied[i]++;
+                any = 1;
             }
+        }
+        if (any || rec->enemy_known || rec->enemy_complete) {
+            used++;
         }
     }
-    if (prior && used > 0) {
-        double sum = 0.0;
-        int seen = 0;
-        for (int i = 0; i < BS_CELLS; i++) {
-            if (observed[i] > 0) {
-                prior[i] = (double)occupied[i] / (double)observed[i];
-                sum += prior[i];
-                seen++;
-            }
+    if (used_out) {
+        *used_out = used;
+    }
+}
+
+static void fill_rates(const int *observed, const int *occupied, double *prior) {
+    double sum = 0.0;
+    int seen = 0;
+    for (int i = 0; i < BS_CELLS; i++) {
+        if (observed[i] > 0) {
+            prior[i] = (double)occupied[i] / (double)observed[i];
+            sum += prior[i];
+            seen++;
         }
-        double fallback = seen > 0 ? sum / (double)seen : 0.17;
-        for (int i = 0; i < BS_CELLS; i++) {
-            if (observed[i] <= 0) {
-                prior[i] = fallback;
-            }
+    }
+    double fallback = seen > 0 ? sum / (double)seen : 0.17;
+    for (int i = 0; i < BS_CELLS; i++) {
+        if (observed[i] <= 0) {
+            prior[i] = fallback;
+        }
+    }
+}
+
+static double observed_average(const double *prior, const int *samples) {
+    double sum = 0.0;
+    int seen = 0;
+    for (int i = 0; i < BS_CELLS; i++) {
+        if (samples[i] > 0) {
+            sum += prior[i];
+            seen++;
+        }
+    }
+    return seen > 0 ? sum / (double)seen : 0.17;
+}
+
+static int cell_clearly_low(double rate, int samples, double average) {
+    if (samples < 2 || average <= 0.0) {
+        return 0;
+    }
+    return rate + 0.12 <= average || rate * 2.0 < average;
+}
+
+static void prepare_opening_history(const BsDatabase *db) {
+    int observed[BS_CELLS];
+    int occupied[BS_CELLS];
+    double rate[BS_CELLS];
+    int used = 0;
+    count_history(db, observed, occupied, &used);
+    memset(g_cold_cell, 0, sizeof(g_cold_cell));
+    memcpy(g_hunt_prior, OPEN_PRIOR, sizeof(g_hunt_prior));
+    g_hunt_prior_ready = 0;
+    if (used <= 0) {
+        return;
+    }
+    fill_rates(observed, occupied, rate);
+    double average = observed_average(rate, observed);
+    for (int i = 0; i < BS_CELLS; i++) {
+        if (observed[i] > 0) {
+            g_hunt_prior[i] = 0.62 * OPEN_PRIOR[i] + 0.38 * rate[i];
+        }
+        if (cell_clearly_low(rate[i], observed[i], average)) {
+            g_cold_cell[i] = 1;
+            g_hunt_prior[i] *= 0.40;
+        }
+    }
+    g_hunt_prior_ready = 1;
+}
+
+int bs_history_detail(const BsDatabase *db, double *prior, int *samples, int *games_used) {
+    int observed[BS_CELLS];
+    int occupied[BS_CELLS];
+    int used = 0;
+    count_history(db, observed, occupied, &used);
+    if (samples) {
+        memcpy(samples, observed, sizeof(observed));
+    }
+    if (prior) {
+        memset(prior, 0, sizeof(double) * BS_CELLS);
+        if (used > 0) {
+            fill_rates(observed, occupied, prior);
         }
     }
     if (games_used) {
         *games_used = used;
     }
     return used;
+}
+
+int bs_enemy_history(const BsDatabase *db, double *prior, int *games_used) {
+    return bs_history_detail(db, prior, NULL, games_used);
+}
+
+void bs_apply_history(const BsDatabase *db, const BsBoard *board, BsResult *result) {
+    double prior[BS_CELLS];
+    int samples[BS_CELLS];
+    int games = 0;
+    if (!board || !result || !result->ok) {
+        return;
+    }
+    bs_history_detail(db, prior, samples, &games);
+    if (games <= 0) {
+        return;
+    }
+    double max_prior = 0.0;
+    for (int i = 0; i < BS_CELLS; i++) {
+        if (prior[i] > max_prior) {
+            max_prior = prior[i];
+        }
+    }
+    if (max_prior <= 0.0) {
+        return;
+    }
+    double average = observed_average(prior, samples);
+    int hunt = strcmp(result->mode, "hunt") == 0;
+    int best = result->best_cell;
+    double best_score = -1.0;
+    for (int i = 0; i < BS_CELLS; i++) {
+        if (board->cells[i] != BS_UNKNOWN) {
+            continue;
+        }
+        double blended = result->rec_score[i];
+        if (hunt) {
+            blended = 0.78 * result->rec_score[i] + 0.22 * (prior[i] / max_prior);
+        }
+        if (cell_clearly_low(prior[i], samples[i], average)) {
+            blended *= hunt ? 0.45 : 0.70;
+        }
+        result->rec_score[i] = blended;
+        if (blended > best_score) {
+            best_score = blended;
+            best = i;
+        }
+    }
+    if (best >= 0) {
+        result->best_cell = best;
+    }
 }
 
 int bs_recommend_opening(const BsConfig *cfg, const BsDatabase *db, unsigned seed, BsOpeningPick *out) {
@@ -1179,6 +1491,7 @@ int bs_recommend_opening(const BsConfig *cfg, const BsDatabase *db, unsigned see
     out->prior_sims = 48;
     out->candidates = 24;
     out->enemy_records = history_enemy_games(db);
+    prepare_opening_history(db);
 
     BsOpeningPick pool[24];
     int edges[24];
@@ -1186,7 +1499,13 @@ int bs_recommend_opening(const BsConfig *cfg, const BsDatabase *db, unsigned see
 
     for (int cand = 0; cand < out->candidates; cand++) {
         BsLayout layout;
-        int made = spaced_layout(cfg, &layout);
+        int made = 0;
+        if (g_hunt_prior_ready && (cand % 2) == 0) {
+            made = cold_layout(cfg, &layout);
+        }
+        if (!made) {
+            made = spaced_layout(cfg, &layout);
+        }
         if (!made && !random_layout(cfg, &layout)) {
             continue;
         }
@@ -1228,6 +1547,23 @@ int bs_recommend_opening(const BsConfig *cfg, const BsDatabase *db, unsigned see
                 used_history = 1;
             }
         }
+        if (g_hunt_prior_ready) {
+            int cold_ships = 0;
+            int ship_cells_n = 0;
+            for (int i = 0; i < BS_CELLS; i++) {
+                if (!occ[i]) {
+                    continue;
+                }
+                ship_cells_n++;
+                if (g_cold_cell[i]) {
+                    cold_ships++;
+                }
+            }
+            used_history = 1;
+            if (ship_cells_n > 0 && cold_ships > 0) {
+                rate += 0.12 * ((double)cold_ships / (double)ship_cells_n);
+            }
+        }
         BsOpeningPick pick;
         memset(&pick, 0, sizeof(pick));
         pick.layout = layout;
@@ -1260,16 +1596,41 @@ int bs_recommend_opening(const BsConfig *cfg, const BsDatabase *db, unsigned see
         }
     }
     double rate_floor = best_rate - (2.0 / (double)out->prior_sims);
+    int cold_on[24];
+    int best_cold = -1;
+    for (int i = 0; i < generated; i++) {
+        cold_on[i] = 0;
+        if (!g_hunt_prior_ready || pool[i].win_rate + 1e-12 < rate_floor) {
+            continue;
+        }
+        unsigned char occ[BS_CELLS];
+        bs_layout_occupancy(&pool[i].layout, occ);
+        for (int c = 0; c < BS_CELLS; c++) {
+            if (occ[c] && g_cold_cell[c]) {
+                cold_on[i]++;
+            }
+        }
+        if (cold_on[i] > best_cold) {
+            best_cold = cold_on[i];
+        }
+    }
     int best_edges = 1000;
     for (int i = 0; i < generated; i++) {
-        if (pool[i].win_rate + 1e-12 >= rate_floor && edges[i] < best_edges) {
+        if (pool[i].win_rate + 1e-12 < rate_floor) {
+            continue;
+        }
+        if (g_hunt_prior_ready && cold_on[i] != best_cold) {
+            continue;
+        }
+        if (edges[i] < best_edges) {
             best_edges = edges[i];
         }
     }
     BsOpeningPick best[24];
     int nbest = 0;
     for (int i = 0; i < generated; i++) {
-        if (pool[i].win_rate + 1e-12 >= rate_floor && edges[i] == best_edges) {
+        if (pool[i].win_rate + 1e-12 >= rate_floor && edges[i] == best_edges &&
+            (!g_hunt_prior_ready || cold_on[i] == best_cold)) {
             best[nbest++] = pool[i];
         }
     }

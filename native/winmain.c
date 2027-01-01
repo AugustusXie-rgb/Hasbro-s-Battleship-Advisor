@@ -57,6 +57,9 @@ typedef struct {
     int cover[BS_CELLS];
     int own_ready;
     BsLayout own_layout;
+    int shot_n;
+    int shot_cell[BS_CELLS];
+    int shot_hit[BS_CELLS];
 } Snapshot;
 
 typedef struct {
@@ -159,6 +162,9 @@ static wchar_t g_db_path[MAX_PATH];
 static wchar_t g_db_dir[MAX_PATH];
 static wchar_t g_algo_path[MAX_PATH];
 static wchar_t g_last_game_path[MAX_PATH];
+static int g_shot_n;
+static int g_shot_cell[BS_CELLS];
+static int g_shot_hit[BS_CELLS];
 
 int hba_bind_algorithm(const wchar_t *dll_path);
 static BsOpeningPick g_opening;
@@ -230,7 +236,7 @@ static void refresh_control_fonts(void) {
         if (!g_lay_text_font) {
             g_lay_text_font = g_font;
         }
-        InvalidateRect(g_layout_hwnd, NULL, TRUE);
+        InvalidateRect(g_layout_hwnd, NULL, FALSE);
     }
 }
 
@@ -387,6 +393,9 @@ static void capture_snapshot(Snapshot *snap) {
     memcpy(snap->cover, g_cover, sizeof(g_cover));
     snap->own_ready = g_own_ready;
     snap->own_layout = g_own_layout;
+    snap->shot_n = g_shot_n;
+    memcpy(snap->shot_cell, g_shot_cell, sizeof(g_shot_cell));
+    memcpy(snap->shot_hit, g_shot_hit, sizeof(g_shot_hit));
 }
 
 static void restore_snapshot(const Snapshot *snap) {
@@ -395,6 +404,9 @@ static void restore_snapshot(const Snapshot *snap) {
     memcpy(g_cover, snap->cover, sizeof(g_cover));
     g_own_ready = snap->own_ready;
     g_own_layout = snap->own_layout;
+    g_shot_n = snap->shot_n;
+    memcpy(g_shot_cell, snap->shot_cell, sizeof(g_shot_cell));
+    memcpy(g_shot_hit, snap->shot_hit, sizeof(g_shot_hit));
 }
 
 static void push_undo(void) {
@@ -407,38 +419,44 @@ static void push_undo(void) {
     }
 }
 
-static void apply_history_to_recommendation(void) {
-    double prior[BS_CELLS];
-    int games = 0;
-    bs_enemy_history(&g_db, prior, &games);
-    if (games <= 0 || strcmp(g_result.mode, "hunt") != 0) {
-        return;
-    }
-    double max_prior = 0.0;
-    for (int i = 0; i < BS_CELLS; i++) {
-        if (prior[i] > max_prior) {
-            max_prior = prior[i];
-        }
-    }
-    if (max_prior <= 0.0) {
-        return;
-    }
-    int best = g_result.best_cell;
-    double best_score = -1.0;
-    for (int i = 0; i < BS_CELLS; i++) {
-        if (g_board.cells[i] != BS_UNKNOWN || g_cover[i] >= 0) {
+static void clear_shots(void) {
+    g_shot_n = 0;
+    memset(g_shot_cell, 0, sizeof(g_shot_cell));
+    memset(g_shot_hit, 0, sizeof(g_shot_hit));
+}
+
+static void forget_shot(int cell) {
+    int write = 0;
+    for (int i = 0; i < g_shot_n; i++) {
+        if (g_shot_cell[i] == cell) {
             continue;
         }
-        double blended = 0.78 * g_result.rec_score[i] + 0.22 * (prior[i] / max_prior);
-        g_result.rec_score[i] = blended;
-        if (blended > best_score) {
-            best_score = blended;
-            best = i;
+        g_shot_cell[write] = g_shot_cell[i];
+        g_shot_hit[write] = g_shot_hit[i];
+        write++;
+    }
+    g_shot_n = write;
+}
+
+static void note_shot(int cell, int hit) {
+    if (cell < 0 || cell >= BS_CELLS) {
+        return;
+    }
+    for (int i = 0; i < g_shot_n; i++) {
+        if (g_shot_cell[i] == cell) {
+            g_shot_hit[i] = hit ? 1 : 0;
+            return;
         }
     }
-    if (best >= 0) {
-        g_result.best_cell = best;
+    if (g_shot_n < BS_CELLS) {
+        g_shot_cell[g_shot_n] = cell;
+        g_shot_hit[g_shot_n] = hit ? 1 : 0;
+        g_shot_n++;
     }
+}
+
+static void apply_history_to_recommendation(void) {
+    bs_apply_history(&g_db, &g_board, &g_result);
 }
 
 static void analyze_now(void) {
@@ -464,7 +482,7 @@ static void analyze_now(void) {
     bs_enemy_history(&g_db, NULL, &hist_games);
     if (hist_games > 0 && strcmp(g_result.mode, "hunt") == 0) {
         swprintf(buf, 512,
-                 L"推荐下一步：%ls    最高命中率格：%ls\n模式：%ls    计算：%ls    布局数：%llu\n搜索推荐已结合本地 %d 局敌方记录，含未打完的败局；格子数字仍是当前命中概率。",
+                 L"推荐下一步：%ls    最高命中率格：%ls\n模式：%ls    计算：%ls    布局数：%llu\n搜索推荐已结合本地 %d 局的逐步命中记录；历史命中率明显偏低的格子会降低推荐，格子数字仍是当前命中概率。",
                  best, greedy, mode, how, (unsigned long long)g_result.configurations, hist_games);
     } else {
         swprintf(buf, 512, L"推荐下一步：%ls    最高命中率格：%ls\n模式：%ls    计算：%ls    布局数：%llu", best, greedy,
@@ -519,6 +537,13 @@ static void return_icon_to_tray(int ship) {
         g_board.sunk_owner[cell] = -1;
         g_board.hit_ship[cell] = -1;
         g_cover[cell] = -1;
+        if (g_board.cells[cell] == BS_HIT) {
+            note_shot(cell, 1);
+        } else if (g_board.cells[cell] == BS_MISS) {
+            note_shot(cell, 0);
+        } else {
+            forget_shot(cell);
+        }
     }
     g_board.sunk_mask &= ~(1 << ship);
     g_icon[ship].placed = 0;
@@ -553,6 +578,7 @@ static int try_place_icon(HWND hwnd, int ship, int row, int col, int vertical) {
         g_board.sunk_owner[cell] = ship;
         g_board.hit_ship[cell] = ship;
         g_cover[cell] = ship;
+        note_shot(cell, 1);
     }
     g_board.sunk_mask |= 1 << ship;
     analyze_now();
@@ -570,6 +596,13 @@ static void paint_cell(HWND hwnd, int cell, int state) {
     }
     push_undo();
     g_board.cells[cell] = state;
+    if (state == BS_HIT) {
+        note_shot(cell, 1);
+    } else if (state == BS_MISS) {
+        note_shot(cell, 0);
+    } else {
+        forget_shot(cell);
+    }
     if (state != BS_HIT) {
         g_board.hit_ship[cell] = -1;
     }
@@ -2128,8 +2161,8 @@ static int show_app_dialog(HWND owner, const wchar_t *title, const wchar_t *text
 }
 
 static void show_help(HWND hwnd) {
-    wchar_t text[1800];
-    swprintf(text, 1800,
+    wchar_t text[2400];
+    swprintf(text, 2400,
              L"概率怎么算\n"
              L"对每一个尚未射击的格子，工具会寻找与当前标注一致的合法舰队布局：舰只横竖放置、不重叠、不越界，"
              L"并且覆盖所有尚未击沉的命中格。默认按 Hasbro 经典规则，允许舰只相邻。\n"
@@ -2139,10 +2172,10 @@ static void show_help(HWND hwnd) {
              L"把右侧敌方舰标拖到棋盘上，盖住被击沉的那一艘。两艘舰并排时，各用自己的舰标，不会再把连在一起的命中格当成一艘更长的舰。\n"
              L"舰标盖住的格子按命中计算，不能改标注。把舰标拖回右侧会恢复原来的命中、未命中或未射击状态。\n\n"
              L"开局布阵和战绩库\n"
-             L"主窗口的“推荐开局布阵”打开单独的布局窗口。打开后主窗口仍可操作。布局窗口里可以拖舰标自己摆放，也可以点“重置”再随机给出一个高胜率布局。\n"
+             L"主窗口的“推荐开局布阵”打开单独的布局窗口。打开后主窗口仍可操作。布局窗口里可以拖舰标自己摆放，已经放在棋盘上的舰标可以直接拖到新位置，不必先拖回右侧。冲突或越界时舰标留在原位。也可以点“重置”再随机给出一个高胜率布局。\n"
              L"命中后可以继续射击。两艘己方舰相邻时，对方更容易顺着命中格打到旁边的舰。推荐布局会降低这种相邻。官方规则仍允许相邻，相邻布局仍然合法。\n"
              L"五艘己方舰都放下后，点布局窗口里的“采用此布阵”保存这套开局布阵。没有放完时，这套布局不会被当成已采用。“保存本局胜负”在主窗口。\n"
-             L"胜局和败局都会各存成一个本地文件。败局即使没有完整敌方布阵，也会保存已记录的命中、未命中和已放下的击沉舰标。\n"
+             L"胜局和败局都会各存成一个本地文件。每局还会记下每一步射击的格子，以及该步是命中还是未命中。某些格子的历史命中率明显偏低时，下一步射击推荐和开局布阵都会考虑这一点。败局即使没有完整敌方布阵，也会保存已记录的命中、未命中和已放下的击沉舰标。\n"
              L"对局文件目录：%ls\n"
              L"算法文件：%ls\n\n"
              L"为什么不采用纯贪心\n"
@@ -2309,10 +2342,12 @@ static void layout_fill_text(void) {
     }
     if (g_opening.enemy_records > 0) {
         wchar_t extra[160];
-        swprintf(extra, 160, L"\n开局比较还参考了 %d 局敌方位置。", g_opening.enemy_records);
+        swprintf(extra, 160, L"\n开局比较还参考了 %d 局敌方位置。历史命中率明显偏低的格子，会降低被先搜到的机会。",
+                 g_opening.enemy_records);
         wcscat(text, extra);
     }
-    wcscat(text, L"\n从右侧把己方舰标拖到棋盘上。按住左键时右键旋转。不能重叠或出界，已放下的舰标可拖回右侧。"
+    wcscat(text, L"\n从右侧把己方舰标拖到棋盘上，已放下的舰标也可以直接拖到新位置。按住左键时右键旋转。"
+                 L"不能重叠或出界；冲突时舰标留在原位。已放下的舰标也可以拖回右侧。"
                  L"五艘都放下之前，不会把这套布局当成已采用。");
     wcsncpy(g_layout_text, text, 1799);
     g_layout_text[1799] = 0;
@@ -2381,7 +2416,7 @@ static void adopt_opening(HWND hwnd) {
 
 static void save_finished_game(HWND hwnd) {
     int ans = show_app_dialog(hwnd, L"保存本局",
-                             L"选择“是”表示本局获胜，选择“否”表示本局失败。失败也会保存已记录的命中、未命中和击沉位置。每个对局写成单独的本地文件。",
+                             L"选择“是”表示本局获胜，选择“否”表示本局失败。失败也会保存已记录的命中、未命中、击沉位置，以及每一步射击的格子和结果。每个对局写成单独的本地文件。",
                              1);
     if (ans != IDYES && ans != IDNO) {
         return;
@@ -2431,6 +2466,38 @@ static void save_finished_game(HWND hwnd) {
         }
     }
     rec.shots = shots;
+    rec.shot_n = 0;
+    for (int s = 0; s < g_shot_n && rec.shot_n < BS_CELLS; s++) {
+        int cell = g_shot_cell[s];
+        int mark = (cell >= 0 && cell < BS_CELLS) ? g_board.cells[cell] : BS_UNKNOWN;
+        if (cell >= 0 && cell < BS_CELLS && g_cover[cell] >= 0) {
+            mark = BS_SUNK;
+        }
+        if (mark != BS_HIT && mark != BS_MISS && mark != BS_SUNK) {
+            continue;
+        }
+        rec.shot_cell[rec.shot_n] = cell;
+        rec.shot_hit[rec.shot_n] = (mark == BS_MISS) ? 0 : 1;
+        rec.shot_n++;
+    }
+    for (int i = 0; i < BS_CELLS; i++) {
+        int mark = g_cover[i] >= 0 ? BS_SUNK : g_board.cells[i];
+        if (mark != BS_HIT && mark != BS_MISS && mark != BS_SUNK) {
+            continue;
+        }
+        int found = 0;
+        for (int s = 0; s < rec.shot_n; s++) {
+            if (rec.shot_cell[s] == i) {
+                found = 1;
+                break;
+            }
+        }
+        if (!found && rec.shot_n < BS_CELLS) {
+            rec.shot_cell[rec.shot_n] = i;
+            rec.shot_hit[rec.shot_n] = (mark == BS_MISS) ? 0 : 1;
+            rec.shot_n++;
+        }
+    }
     if (!save_game_file(&rec)) {
         show_app_dialog(hwnd, L"保存失败", L"无法写入本地对局文件。请确认程序目录可写。", 0);
         return;
@@ -2438,11 +2505,11 @@ static void save_finished_game(HWND hwnd) {
     analyze_now();
     wchar_t msg[900];
     swprintf(msg, 900,
-             L"已保存本局%ls。本地现有 %d 局。\n文件：\n%ls\n%ls\n已记录命中 %d 格、未命中 %d 格、击沉舰标 %d 艘。\n%ls",
+             L"已保存本局%ls。本地现有 %d 局。\n文件：\n%ls\n%ls\n已记录命中 %d 格、未命中 %d 格、击沉舰标 %d 艘，并记下 %d 步射击。\n%ls",
              rec.win ? L"胜利" : L"失败", g_db.n, g_last_game_path,
              rec.has_own ? L"已记录我方布阵，可用于以后的开局比较。"
                          : L"本局没有采用开局布阵，所以没有保存我方布局。这一局的胜负不会用于以后比较我方布阵。",
-             hits, misses, placed,
+             hits, misses, placed, rec.shot_n,
              rec.enemy_complete ? L"五艘敌舰都已放下，这是完整敌方布阵。"
                                 : L"敌方布阵还不完整，但已记录的位置会用于以后的射击推荐和开局比较。");
     show_app_dialog(hwnd, L"战绩已保存", msg, 0);
@@ -3016,6 +3083,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
             push_undo();
             bs_clear_board(&g_board);
             reset_icons();
+            clear_shots();
             g_own_ready = 0;
             g_opening_ready = 0;
             analyze_now();
@@ -3214,7 +3282,7 @@ static void layout_window_refresh(void) {
     apply_font(g_lay_reset, g_font);
     apply_font(g_lay_adopt, g_font);
     apply_font(g_lay_close, g_font);
-    InvalidateRect(g_layout_hwnd, NULL, TRUE);
+    InvalidateRect(g_layout_hwnd, NULL, FALSE);
 }
 
 static void layout_draw_ship(HDC hdc, int x, int y, int len, int vertical, COLORREF fill) {
@@ -3255,34 +3323,47 @@ static LRESULT CALLBACK LayoutProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lP
         mmi->ptMinTrackSize.y = 560;
         return 0;
     }
+    case WM_ERASEBKGND:
+        return 1;
     case WM_PAINT: {
         PAINTSTRUCT ps;
         HDC hdc = BeginPaint(hwnd, &ps);
         RECT rc;
         GetClientRect(hwnd, &rc);
+        int width = rc.right - rc.left;
+        int height = rc.bottom - rc.top;
+        if (width < 1) {
+            width = 1;
+        }
+        if (height < 1) {
+            height = 1;
+        }
+        HDC mem = CreateCompatibleDC(hdc);
+        HBITMAP bmp = CreateCompatibleBitmap(hdc, width, height);
+        HGDIOBJ old_bmp = SelectObject(mem, bmp);
         HBRUSH bg = CreateSolidBrush(RGB(252, 250, 246));
-        FillRect(hdc, &rc, bg);
+        FillRect(mem, &rc, bg);
         DeleteObject(bg);
-        SetBkMode(hdc, TRANSPARENT);
-        SetTextColor(hdc, RGB(30, 30, 30));
-        SelectObject(hdc, g_lay_text_font ? g_lay_text_font : g_font);
+        SetBkMode(mem, TRANSPARENT);
+        SetTextColor(mem, RGB(30, 30, 30));
+        SelectObject(mem, g_lay_text_font ? g_lay_text_font : g_font);
         g_wrap_unclipped = 1;
-        wrap_text(hdc, g_layout_text, rc.right - 32, 16, 12, text_line_height(hdc), 1);
+        wrap_text(mem, g_layout_text, rc.right - 32, 16, 12, text_line_height(mem), 1);
         g_wrap_unclipped = 0;
 
         int board_x = g_lay_board_x + g_lay_label_w;
         int board_y = g_lay_board_y + g_lay_label_h;
-        SelectObject(hdc, g_font_small);
+        SelectObject(mem, g_font_small);
         for (int c = 0; c < BS_SIZE; c++) {
             wchar_t lab[4];
             swprintf(lab, 4, L"%d", c + 1);
             RECT box = {board_x + c * g_lay_cell, g_lay_board_y, board_x + (c + 1) * g_lay_cell, board_y};
-            DrawTextW(hdc, lab, -1, &box, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+            DrawTextW(mem, lab, -1, &box, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
         }
         for (int r = 0; r < BS_SIZE; r++) {
             wchar_t lab[2] = {(wchar_t)(L'A' + r), 0};
             RECT box = {g_lay_board_x, board_y + r * g_lay_cell, board_x - 2, board_y + (r + 1) * g_lay_cell};
-            DrawTextW(hdc, lab, -1, &box, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+            DrawTextW(mem, lab, -1, &box, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
         }
         for (int r = 0; r < BS_SIZE; r++) {
             for (int c = 0; c < BS_SIZE; c++) {
@@ -3294,27 +3375,27 @@ static LRESULT CALLBACK LayoutProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lP
                 }
                 COLORREF fill = owner >= 0 ? opening_ship_color(owner) : RGB(248, 244, 238);
                 HBRUSH br = CreateSolidBrush(fill);
-                FillRect(hdc, &box, br);
+                FillRect(mem, &box, br);
                 DeleteObject(br);
                 HPEN pen = CreatePen(PS_SOLID, 1, RGB(120, 120, 120));
-                HPEN old = SelectObject(hdc, pen);
-                SelectObject(hdc, GetStockObject(NULL_BRUSH));
-                Rectangle(hdc, box.left, box.top, box.right + 1, box.bottom + 1);
-                SelectObject(hdc, old);
+                HPEN old = SelectObject(mem, pen);
+                SelectObject(mem, GetStockObject(NULL_BRUSH));
+                Rectangle(mem, box.left, box.top, box.right + 1, box.bottom + 1);
+                SelectObject(mem, old);
                 DeleteObject(pen);
             }
         }
-        SelectObject(hdc, g_lay_cell < 26 ? g_font_small : g_font);
+        SelectObject(mem, g_lay_cell < 26 ? g_font_small : g_font);
         for (int s = 0; s < g_cfg.n_ships; s++) {
             int placed = g_lay_icon[s].placed && !(g_lay_drag == s && g_lay_from_board);
             COLORREF fill = placed || (g_lay_drag == s && !g_lay_icon[s].placed) ? RGB(176, 176, 176) : RGB(46, 92, 138);
             if (!placed) {
                 fill = (g_lay_drag == s) ? RGB(176, 176, 176) : RGB(46, 92, 138);
             }
-            layout_draw_ship(hdc, g_lay_tray[s].left, g_lay_tray[s].top, g_cfg.lengths[s], 0, fill);
+            layout_draw_ship(mem, g_lay_tray[s].left, g_lay_tray[s].top, g_cfg.lengths[s], 0, fill);
             const wchar_t *name = s < 5 ? SHIP_NAMES[s] : L"自定义舰";
-            SetTextColor(hdc, placed ? RGB(120, 120, 120) : RGB(30, 30, 30));
-            TextOutW(hdc, g_lay_tray[s].right + 8, g_lay_tray[s].top + (g_lay_cell > 22 ? 6 : 2), name, (int)wcslen(name));
+            SetTextColor(mem, placed ? RGB(120, 120, 120) : RGB(30, 30, 30));
+            TextOutW(mem, g_lay_tray[s].right + 8, g_lay_tray[s].top + (g_lay_cell > 22 ? 6 : 2), name, (int)wcslen(name));
         }
         if (g_lay_drag >= 0) {
             int len = g_cfg.lengths[g_lay_drag];
@@ -3347,8 +3428,13 @@ static LRESULT CALLBACK LayoutProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lP
                     fill = RGB(176, 64, 64);
                 }
             }
-            layout_draw_ship(hdc, gx, gy, len, g_lay_vertical, fill);
+            layout_draw_ship(mem, gx, gy, len, g_lay_vertical, fill);
         }
+        BitBlt(hdc, ps.rcPaint.left, ps.rcPaint.top, ps.rcPaint.right - ps.rcPaint.left,
+               ps.rcPaint.bottom - ps.rcPaint.top, mem, ps.rcPaint.left, ps.rcPaint.top, SRCCOPY);
+        SelectObject(mem, old_bmp);
+        DeleteObject(bmp);
+        DeleteDC(mem);
         EndPaint(hwnd, &ps);
         return 0;
     }
@@ -3365,6 +3451,7 @@ static LRESULT CALLBACK LayoutProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lP
             g_lay_y = y;
             SetCapture(hwnd);
             InvalidateRect(hwnd, NULL, FALSE);
+            UpdateWindow(hwnd);
             return 0;
         }
         if (cell >= 0 && g_lay_cover[cell] >= 0) {
@@ -3375,6 +3462,7 @@ static LRESULT CALLBACK LayoutProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lP
             g_lay_y = y;
             SetCapture(hwnd);
             InvalidateRect(hwnd, NULL, FALSE);
+            UpdateWindow(hwnd);
             return 0;
         }
         return 0;
@@ -3384,12 +3472,14 @@ static LRESULT CALLBACK LayoutProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lP
             g_lay_x = GET_X_LPARAM(lParam);
             g_lay_y = GET_Y_LPARAM(lParam);
             InvalidateRect(hwnd, NULL, FALSE);
+            UpdateWindow(hwnd);
         }
         return 0;
     case WM_RBUTTONDOWN:
-        if (g_lay_drag >= 0 && !g_lay_from_board) {
+        if (g_lay_drag >= 0) {
             g_lay_vertical = !g_lay_vertical;
             InvalidateRect(hwnd, NULL, FALSE);
+            UpdateWindow(hwnd);
             return 0;
         }
         break;
@@ -3409,7 +3499,30 @@ static LRESULT CALLBACK LayoutProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lP
                     layout_rebuild_cover();
                     g_own_ready = 0;
                 } else {
-                    show_app_dialog(hwnd, L"舰标不能改放", L"已放下的舰标不能直接改到别的格子。请先拖回右侧，再重新放下。", 0);
+                    int row = cell / 10;
+                    int col = cell % 10;
+                    int len = g_cfg.lengths[ship];
+                    if (!vertical && col + len > 10) {
+                        col = 10 - len;
+                    }
+                    if (vertical && row + len > 10) {
+                        row = 10 - len;
+                    }
+                    int cells[6];
+                    int n = bs_ship_cells(row, col, len, vertical, cells);
+                    int bad = n != len;
+                    for (int k = 0; k < n && !bad; k++) {
+                        if (g_lay_cover[cells[k]] >= 0 && g_lay_cover[cells[k]] != ship) {
+                            bad = 1;
+                        }
+                    }
+                    if (!bad) {
+                        g_lay_icon[ship].row = row;
+                        g_lay_icon[ship].col = col;
+                        g_lay_icon[ship].vertical = vertical;
+                        layout_rebuild_cover();
+                        g_own_ready = 0;
+                    }
                 }
             } else if (cell >= 0) {
                 int row = cell / 10;
@@ -3443,6 +3556,7 @@ static LRESULT CALLBACK LayoutProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lP
                 }
             }
             InvalidateRect(hwnd, NULL, FALSE);
+            UpdateWindow(hwnd);
             return 0;
         }
         return 0;
