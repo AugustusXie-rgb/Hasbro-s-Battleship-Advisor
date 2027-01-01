@@ -3,6 +3,8 @@
 #define WIN32_LEAN_AND_MEAN
 
 #include <windows.h>
+#include <shlobj.h>
+#include <objbase.h>
 #include <stdio.h>
 #include <string.h>
 #include <wchar.h>
@@ -11,6 +13,7 @@
 #define ID_INSTALL 102
 #define ID_LAUNCH 103
 #define ID_STATUS 104
+#define ID_SHORTCUT 105
 
 #define RES_EXE 201
 #define RES_DLL 202
@@ -18,6 +21,7 @@
 static HWND g_path;
 static HWND g_status;
 static HWND g_launch;
+static HWND g_shortcut;
 static HWND g_intro;
 static HWND g_label;
 static HWND g_install;
@@ -62,6 +66,54 @@ static int ensure_dir(const wchar_t *path) {
         return 1;
     }
     return GetLastError() == ERROR_ALREADY_EXISTS;
+}
+
+static int desktop_shortcut_path(wchar_t *path, int len) {
+    wchar_t desktop[MAX_PATH];
+    if (FAILED(SHGetFolderPathW(NULL, CSIDL_DESKTOPDIRECTORY, NULL, SHGFP_TYPE_CURRENT, desktop))) {
+        return 0;
+    }
+    swprintf(path, (size_t)len, L"%ls\\Hasbro Battleship 战术辅助.lnk", desktop);
+    return 1;
+}
+
+static int write_desktop_shortcut(const wchar_t *dir) {
+    wchar_t link[MAX_PATH];
+    wchar_t exe[MAX_PATH];
+    if (!desktop_shortcut_path(link, MAX_PATH)) {
+        return 0;
+    }
+    swprintf(exe, MAX_PATH, L"%ls\\HasbroBattleshipAdvisor.exe", dir);
+    HRESULT init = CoInitialize(NULL);
+    IShellLinkW *shell_link = NULL;
+    HRESULT hr = CoCreateInstance(&CLSID_ShellLink, NULL, CLSCTX_INPROC_SERVER, &IID_IShellLinkW, (void **)&shell_link);
+    if (FAILED(hr) || !shell_link) {
+        if (SUCCEEDED(init)) {
+            CoUninitialize();
+        }
+        return 0;
+    }
+    shell_link->lpVtbl->SetPath(shell_link, exe);
+    shell_link->lpVtbl->SetWorkingDirectory(shell_link, dir);
+    shell_link->lpVtbl->SetDescription(shell_link, L"Hasbro Battleship 战术辅助");
+    IPersistFile *file = NULL;
+    hr = shell_link->lpVtbl->QueryInterface(shell_link, &IID_IPersistFile, (void **)&file);
+    if (SUCCEEDED(hr) && file) {
+        hr = file->lpVtbl->Save(file, link, TRUE);
+        file->lpVtbl->Release(file);
+    }
+    shell_link->lpVtbl->Release(shell_link);
+    if (SUCCEEDED(init)) {
+        CoUninitialize();
+    }
+    return SUCCEEDED(hr);
+}
+
+static void remove_desktop_shortcut(void) {
+    wchar_t link[MAX_PATH];
+    if (desktop_shortcut_path(link, MAX_PATH)) {
+        DeleteFileW(link);
+    }
 }
 
 static int install_to(const wchar_t *dir) {
@@ -128,17 +180,21 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
         wchar_t dir[MAX_PATH];
         default_dir(dir, MAX_PATH);
         SetWindowTextW(g_path, dir);
-        g_launch = CreateWindowW(L"BUTTON", L"安装后启动", WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX, 16, 138, 180, 28, hwnd,
+        g_launch = CreateWindowW(L"BUTTON", L"安装后启动", WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX, 16, 136, 180, 26, hwnd,
                                  (HMENU)(INT_PTR)ID_LAUNCH, NULL, NULL);
         SendMessageW(g_launch, BM_SETCHECK, BST_CHECKED, 0);
-        g_install = CreateWindowW(L"BUTTON", L"安装", WS_CHILD | WS_VISIBLE | BS_DEFPUSHBUTTON, 456, 134, 120, 34, hwnd,
+        g_shortcut = CreateWindowW(L"BUTTON", L"创建桌面快捷方式", WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX, 16, 166, 240, 26,
+                                   hwnd, (HMENU)(INT_PTR)ID_SHORTCUT, NULL, NULL);
+        SendMessageW(g_shortcut, BM_SETCHECK, BST_CHECKED, 0);
+        g_install = CreateWindowW(L"BUTTON", L"安装", WS_CHILD | WS_VISIBLE | BS_DEFPUSHBUTTON, 456, 160, 120, 34, hwnd,
                                   (HMENU)(INT_PTR)ID_INSTALL, NULL, NULL);
-        g_status = CreateWindowW(L"STATIC", L"尚未安装。", WS_CHILD | WS_VISIBLE, 16, 182, 560, 64, hwnd,
+        g_status = CreateWindowW(L"STATIC", L"尚未安装。", WS_CHILD | WS_VISIBLE, 16, 206, 560, 64, hwnd,
                                  (HMENU)(INT_PTR)ID_STATUS, NULL, NULL);
         apply_font(g_intro);
         apply_font(g_label);
         apply_font(g_path);
         apply_font(g_launch);
+        apply_font(g_shortcut);
         apply_font(g_install);
         apply_font(g_status);
         return 0;
@@ -151,7 +207,16 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
                 set_status(L"安装失败。请确认该目录可写，并且安装包完整。");
                 return 0;
             }
-            set_status(L"安装完成。程序、算法文件和对局目录已放在同一位置。");
+            if (SendMessageW(g_shortcut, BM_GETCHECK, 0, 0) == BST_CHECKED) {
+                if (!write_desktop_shortcut(dir)) {
+                    set_status(L"程序已安装，但桌面快捷方式没有创建成功。");
+                    return 0;
+                }
+                set_status(L"安装完成。程序、算法文件、对局目录和桌面快捷方式已就绪。");
+            } else {
+                remove_desktop_shortcut();
+                set_status(L"安装完成。程序、算法文件和对局目录已放在同一位置。");
+            }
             if (SendMessageW(g_launch, BM_GETCHECK, 0, 0) == BST_CHECKED) {
                 launch_installed(dir);
             }
@@ -195,7 +260,10 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE prev, PWSTR cmd, int show) {
     wchar_t dir[MAX_PATH];
     if (parse_silent(cmd, dir, MAX_PATH)) {
         g_silent = 1;
-        return install_to(dir) ? 0 : 1;
+        if (!install_to(dir)) {
+            return 1;
+        }
+        return write_desktop_shortcut(dir) ? 0 : 1;
     }
     WNDCLASSW wc;
     memset(&wc, 0, sizeof(wc));
@@ -207,7 +275,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE prev, PWSTR cmd, int show) {
     RegisterClassW(&wc);
     HWND hwnd = CreateWindowW(L"HasbroBattleshipSetup", L"安装 Hasbro Battleship 战术辅助",
                               WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX, CW_USEDEFAULT, CW_USEDEFAULT, 620,
-                              320, NULL, NULL, inst, NULL);
+                              360, NULL, NULL, inst, NULL);
     ShowWindow(hwnd, show);
     MSG msg;
     while (GetMessageW(&msg, NULL, 0, 0)) {

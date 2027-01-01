@@ -335,6 +335,7 @@ static int side_head_height(HWND hwnd, int side_w) {
     int hint_h = wrapped_text_height(hwnd, g_font_small, L"按住左键时右键旋转。已放下的舰标变暗，只能拖回此处。", text_w);
     int legend_h = painted_wrap_height(hwnd, g_font, L"格子数字 = 命中概率(%)", text_w) +
                    painted_wrap_height(hwnd, g_font, L"红色越深 = 越推荐下一步", text_w) +
+                   painted_wrap_height(hwnd, g_font, L"黑叉标出推荐射击的格子", text_w) +
                    painted_wrap_height(hwnd, g_font, L"推荐看整盘期望，不只看当前最高概率", text_w);
     int tray_title_h = painted_wrap_height(hwnd, g_font, L"敌方舰标：左键拖到棋盘", text_w);
     return scale_px(22) + 5 * line_h + scale_px(4) + legend_h + scale_px(4) + tray_title_h + 5 * side_tray_h() + hint_h +
@@ -1431,6 +1432,33 @@ static void draw_title(HDC hdc, int client_w) {
     }
 }
 
+static void draw_recommend_mark(HDC hdc, RECT box) {
+    int w = box.right - box.left;
+    int h = box.bottom - box.top;
+    int inset = w >= 48 ? 7 : 4;
+    int gap = w >= 48 ? w / 4 : w / 5;
+    int thick = w >= 56 ? 3 : 2;
+    HPEN pen = CreatePen(PS_SOLID, thick, RGB(0, 0, 0));
+    HPEN old = SelectObject(hdc, pen);
+    int left = box.left + inset;
+    int top = box.top + inset;
+    int right = box.right - inset;
+    int bottom = box.bottom - inset;
+    int cx = (box.left + box.right) / 2;
+    int cy = (box.top + box.bottom) / 2;
+    MoveToEx(hdc, left, top, NULL);
+    LineTo(hdc, cx - gap, cy - gap);
+    MoveToEx(hdc, right, top, NULL);
+    LineTo(hdc, cx + gap, cy - gap);
+    MoveToEx(hdc, left, bottom, NULL);
+    LineTo(hdc, cx - gap, cy + gap);
+    MoveToEx(hdc, right, bottom, NULL);
+    LineTo(hdc, cx + gap, cy + gap);
+    SelectObject(hdc, old);
+    DeleteObject(pen);
+    (void)h;
+}
+
 static void draw_board(HDC hdc) {
     RECT rc;
     GetClientRect(g_hwnd, &rc);
@@ -1509,12 +1537,7 @@ static void draw_board(HDC hdc) {
             SelectObject(hdc, g_font_cell ? g_font_cell : g_font);
             DrawTextW(hdc, text, -1, &box, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
             if (g_result.rec_rank[i] == 1 && g_board.cells[i] == BS_UNKNOWN) {
-                HPEN rec = CreatePen(PS_SOLID, 3, RGB(160, 0, 0));
-                HPEN oldp = SelectObject(hdc, rec);
-                SelectObject(hdc, GetStockObject(NULL_BRUSH));
-                Rectangle(hdc, box.left + 2, box.top + 2, box.right - 2, box.bottom - 2);
-                SelectObject(hdc, oldp);
-                DeleteObject(rec);
+                draw_recommend_mark(hdc, box);
             }
         }
     }
@@ -1634,6 +1657,7 @@ static void draw_side(HDC hdc) {
         const wchar_t *legend[] = {
             L"格子数字 = 命中概率(%)",
             L"红色越深 = 越推荐下一步",
+            L"黑叉标出推荐射击的格子",
             L"推荐看整盘期望，不只看当前最高概率",
         };
         HDC measure = hdc;
@@ -1642,7 +1666,7 @@ static void draw_side(HDC hdc) {
         if (paint_h < line_h) {
             paint_h = line_h;
         }
-        for (int i = 0; i < 3; i++) {
+        for (int i = 0; i < 4; i++) {
             wrap_text(hdc, legend[i], text_w, x, y, paint_h, 1);
             y += painted_wrap_height(g_hwnd, g_font, legend[i], text_w);
         }
@@ -2100,7 +2124,9 @@ static void show_help(HWND hwnd) {
              L"算法文件：%ls\n\n"
              L"为什么不采用纯贪心\n"
              L"每一步命中概率最高的格子，并不一定让整盘期望射击次数最少。推荐分数综合考虑当前命中概率、信息量、"
-             L"命中后的追击与击沉确认，以及这一枪之后的估计剩余射击。红色越饱和，越建议作为下一步。",
+             L"命中后的追击与击沉确认，以及这一枪之后的估计剩余射击。红色越饱和，越建议作为下一步。"
+             L"推荐射击的格子还会画上黑色叉号，格子中间的概率数字仍然可读。\n"
+             L"右键格子打开小菜单，可选命中、未命中或清除标记。被已放下舰标盖住的格子保持锁定。",
              g_db_dir[0] ? g_db_dir : L"（尚未确定路径）", g_algo_path[0] ? g_algo_path : L"（尚未确定路径）");
     show_app_dialog(hwnd, L"说明：概率与推荐", text, 0);
 }
@@ -2370,8 +2396,8 @@ static void create_controls(HWND hwnd) {
     SendMessageW(g_status, WM_SETFONT, (WPARAM)g_font, TRUE);
     g_help = CreateWindowW(
         L"STATIC",
-        L"右键格子打开菜单：命中、未命中、未确认。击沉时把右侧舰标拖到棋盘。每次标注后自动重算。"
-        L"格子数字是命中概率。红色越饱和越建议下一步。窗口可缩放或最大化；放不下时会出现滚动条。",
+        L"右键格子打开菜单：命中、未命中、清除标记。被舰标盖住的格子不能改。每次标注后自动重算。"
+        L"格子数字是命中概率。黑叉标出推荐射击的格子。窗口可缩放或最大化；放不下时会出现滚动条。",
         WS_CHILD, 0, 0, 10, 10, hwnd, NULL, GetModuleHandleW(NULL), NULL);
     SendMessageW(g_help, WM_SETFONT, (WPARAM)g_font_small, TRUE);
 }
@@ -2444,7 +2470,7 @@ static void show_cell_menu(HWND hwnd, int cell, int screen_x, int screen_y) {
         registered = 1;
     }
 
-    const wchar_t *labels[] = {L"命中", L"未命中", L"未确认"};
+    const wchar_t *labels[] = {L"命中", L"未命中", L"清除标记"};
     const int ids[] = {IDM_HIT, IDM_MISS, IDM_UNKNOWN};
     int width = 240;
     HDC measure = GetDC(hwnd);
@@ -2473,7 +2499,7 @@ static void show_cell_menu(HWND hwnd, int cell, int screen_x, int screen_y) {
     if (screen_y < work.top + 4) {
         screen_y = work.top + 4;
     }
-    g_popup = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_TOPMOST, L"BattleshipMarkPopup", L"",
+    g_popup = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_TOPMOST, L"BattleshipMarkPopup", L"标注格子",
                               WS_POPUP | WS_BORDER, screen_x, screen_y, width, height, hwnd, NULL,
                               GetModuleHandleW(NULL), NULL);
     for (int i = 0; i < 3; i++) {
@@ -2668,6 +2694,29 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
             return 0;
         }
         break;
+    case WM_RBUTTONUP:
+        if (g_drag_ship >= 0) {
+            return 0;
+        }
+        {
+            POINT pt = {GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
+            RECT client_rc;
+            GetClientRect(hwnd, &client_rc);
+            if (g_footer_h > 0 && pt.y >= client_rc.bottom - g_footer_h) {
+                return 0;
+            }
+            int cell = hit_test_cell(pt.x, pt.y);
+            if (cell >= 0 && g_cover[cell] >= 0) {
+                show_app_dialog(hwnd, L"格子已锁定", L"这格被已击沉的舰标盖住，不能改标注。把该舰标拖回右侧即可恢复原来的状态。", 0);
+                return 0;
+            }
+            if (cell >= 0) {
+                ClientToScreen(hwnd, &pt);
+                show_cell_menu(hwnd, cell, pt.x, pt.y);
+                return 0;
+            }
+        }
+        break;
     case WM_LBUTTONUP:
         if (g_drag_ship >= 0) {
             int ship = g_drag_ship;
@@ -2720,6 +2769,9 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
             int cell = hit_test_cell(client.x, client.y);
             if (cell >= 0 && g_cover[cell] >= 0) {
                 show_app_dialog(hwnd, L"格子已锁定", L"这格被已击沉的舰标盖住，不能改标注。把该舰标拖回右侧即可恢复原来的状态。", 0);
+                return 0;
+            }
+            if (g_popup) {
                 return 0;
             }
             if (cell < 0) {

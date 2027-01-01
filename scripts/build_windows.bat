@@ -29,7 +29,7 @@ copy /Y dist\HasbroBattleshipAdvisor.exe native\payload\HasbroBattleshipAdvisor.
 copy /Y dist\hba_algorithm.dll native\payload\hba_algorithm.dll >nul
 %WINDRES% native\setup.rc -O coff -o native\setup_res.o
 if %ERRORLEVEL% neq 0 exit /b 1
-%CC% -O2 -std=c11 -municode -mwindows -o dist\HasbroBattleshipAdvisor-Setup.exe native\setup.c native\setup_res.o -lgdi32 -luser32
+%CC% -O2 -std=c11 -municode -mwindows -o dist\HasbroBattleshipAdvisor-Setup.exe native\setup.c native\setup_res.o -lgdi32 -luser32 -lshell32 -lole32 -luuid
 if %ERRORLEVEL% neq 0 exit /b 1
 
 echo 已生成 dist\HasbroBattleshipAdvisor.exe

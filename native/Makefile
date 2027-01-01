@@ -36,7 +36,7 @@ win: ../dist/HasbroBattleshipAdvisor-Setup.exe
 	cp ../dist/HasbroBattleshipAdvisor.exe payload/HasbroBattleshipAdvisor.exe
 	cp ../dist/hba_algorithm.dll payload/hba_algorithm.dll
 	$(WINDRES) setup.rc -O coff -o setup_res.o
-	$(MINGW) -O2 -Wall -std=c11 -municode -mwindows -o $@ setup.c setup_res.o -lgdi32 -luser32
+	$(MINGW) -O2 -Wall -std=c11 -municode -mwindows -o $@ setup.c setup_res.o -lgdi32 -luser32 -lshell32 -lole32 -luuid
 
 clean:
 	rm -f libbattleship.so test_engine bs_cli setup_res.o
