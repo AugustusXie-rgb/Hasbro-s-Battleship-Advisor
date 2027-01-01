@@ -2623,7 +2623,21 @@ static void show_cell_menu(HWND hwnd, int cell, int screen_x, int screen_y) {
     GetClientRect(hwnd, &client_rc);
     POINT origin = {0, 0};
     ClientToScreen(hwnd, &origin);
-    RECT bounds = {origin.x, origin.y, origin.x + client_rc.right, origin.y + client_rc.bottom};
+    /* Keep the popup border strictly inside the owner client area. */
+    int pad = scale_px(12);
+    if (pad < 12) {
+        pad = 12;
+    }
+    RECT bounds = {origin.x + pad, origin.y + pad, origin.x + client_rc.right - pad,
+                   origin.y + client_rc.bottom - pad};
+    if (bounds.right < bounds.left + 1) {
+        bounds.left = origin.x;
+        bounds.right = origin.x + client_rc.right;
+    }
+    if (bounds.bottom < bounds.top + 1) {
+        bounds.top = origin.y;
+        bounds.bottom = origin.y + client_rc.bottom;
+    }
     if (width > bounds.right - bounds.left) {
         width = bounds.right - bounds.left;
     }
@@ -2652,6 +2666,36 @@ static void show_cell_menu(HWND hwnd, int cell, int screen_x, int screen_y) {
         SendMessageW(btn, WM_SETFONT, (WPARAM)g_font, TRUE);
     }
     ShowWindow(g_popup, SW_SHOW);
+    {
+        RECT placed;
+        GetWindowRect(g_popup, &placed);
+        int placed_w = placed.right - placed.left;
+        int placed_h = placed.bottom - placed.top;
+        int placed_x = placed.left;
+        int placed_y = placed.top;
+        if (placed_w > bounds.right - bounds.left) {
+            placed_w = bounds.right - bounds.left;
+        }
+        if (placed_h > bounds.bottom - bounds.top) {
+            placed_h = bounds.bottom - bounds.top;
+        }
+        if (placed_x + placed_w > bounds.right) {
+            placed_x = bounds.right - placed_w;
+        }
+        if (placed_y + placed_h > bounds.bottom) {
+            placed_y = bounds.bottom - placed_h;
+        }
+        if (placed_x < bounds.left) {
+            placed_x = bounds.left;
+        }
+        if (placed_y < bounds.top) {
+            placed_y = bounds.top;
+        }
+        if (placed_x != placed.left || placed_y != placed.top || placed_w != placed.right - placed.left ||
+            placed_h != placed.bottom - placed.top) {
+            SetWindowPos(g_popup, NULL, placed_x, placed_y, placed_w, placed_h, SWP_NOZORDER | SWP_NOACTIVATE);
+        }
+    }
     SetForegroundWindow(g_popup);
 }
 
