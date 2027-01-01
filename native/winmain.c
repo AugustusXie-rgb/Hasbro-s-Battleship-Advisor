@@ -25,10 +25,10 @@
 #define ID_ANNOUNCE 110
 #define ID_RECALC 111
 #define ID_OPENING 112
+#define ID_SAVE 113
 
 #define ID_LAY_RESET 301
 #define ID_LAY_ADOPT 302
-#define ID_LAY_SAVE 303
 #define ID_LAY_CLOSE 304
 
 #define IDM_HIT 201
@@ -109,10 +109,10 @@ static HWND g_btn_help;
 static HWND g_btn_recalc;
 static HWND g_btn_apply;
 static HWND g_btn_opening;
+static HWND g_btn_save;
 static HWND g_layout_hwnd;
 static HWND g_lay_reset;
 static HWND g_lay_adopt;
-static HWND g_lay_save;
 static HWND g_lay_close;
 static HFONT g_lay_text_font;
 static HFONT g_font;
@@ -210,6 +210,7 @@ static void refresh_control_fonts(void) {
     apply_font(g_btn_recalc, g_font);
     apply_font(g_btn_apply, g_font);
     apply_font(g_btn_opening, g_font);
+    apply_font(g_btn_save, g_font);
     apply_font(g_fleet_label, g_font);
     for (int i = 0; i < 5; i++) {
         apply_font(g_fleet_edit[i], g_font);
@@ -221,7 +222,6 @@ static void refresh_control_fonts(void) {
     apply_font(g_help, g_font_small);
     apply_font(g_lay_reset, g_font);
     apply_font(g_lay_adopt, g_font);
-    apply_font(g_lay_save, g_font);
     apply_font(g_lay_close, g_font);
     if (g_layout_hwnd) {
         RECT rc;
@@ -853,7 +853,7 @@ static int side_controls_height(HWND hwnd, int side_w, int note_h) {
     int fleet_rows = 1;
     fleet_metrics(hwnd, side_w, &label_w, &edit_w, &edit_step, &apply_w, &fleet_rows);
     int fleet_h = fleet_rows * btn_h + (fleet_rows - 1) * scale_px(4);
-    int controls = 2 * row + btn_h + scale_px(8) + fleet_h + scale_px(6) + check_h + scale_px(3) + check_h +
+    int controls = 3 * row + btn_h + scale_px(8) + fleet_h + scale_px(6) + check_h + scale_px(3) + check_h +
                    scale_px(6) + note_h;
     int minimum = scale_px(220) + note_h;
     return controls > minimum ? controls : minimum;
@@ -1296,8 +1296,9 @@ static void layout_controls(HWND hwnd) {
     place(g_btn_help, x + (bw2 + gap_b) * 2, y + row, bw2, bh);
     place(g_btn_recalc, x + (bw2 + gap_b) * 3, y + row, g_side_w - (bw2 + gap_b) * 3, bh);
     place(g_btn_opening, x, y + row * 2, g_side_w, bh);
+    place(g_btn_save, x, y + row * 3, g_side_w, bh);
 
-    int fleet_y = y + row * 2 + bh + scale_px(8) + gap_extra;
+    int fleet_y = y + row * 3 + bh + scale_px(8) + gap_extra;
     int label_w = 0;
     int edit_w = 0;
     int edit_step = 0;
@@ -2140,7 +2141,7 @@ static void show_help(HWND hwnd) {
              L"开局布阵和战绩库\n"
              L"主窗口的“推荐开局布阵”打开单独的布局窗口。打开后主窗口仍可操作。布局窗口里可以拖舰标自己摆放，也可以点“重置”再随机给出一个高胜率布局。\n"
              L"命中后可以继续射击。两艘己方舰相邻时，对方更容易顺着命中格打到旁边的舰。推荐布局会降低这种相邻。官方规则仍允许相邻，相邻布局仍然合法。\n"
-             L"五艘己方舰都放下后，点布局窗口里的“采用此布阵”。没有放完时，这套布局不会被当成已采用。“保存本局胜负”也在布局窗口里。\n"
+             L"五艘己方舰都放下后，点布局窗口里的“采用此布阵”保存这套开局布阵。没有放完时，这套布局不会被当成已采用。“保存本局胜负”在主窗口。\n"
              L"胜局和败局都会各存成一个本地文件。败局即使没有完整敌方布阵，也会保存已记录的命中、未命中和已放下的击沉舰标。\n"
              L"对局文件目录：%ls\n"
              L"算法文件：%ls\n\n"
@@ -2375,7 +2376,7 @@ static void adopt_opening(HWND hwnd) {
     g_own_ready = 1;
     g_opening.layout = layout;
     g_opening_ready = 1;
-    show_app_dialog(hwnd, L"已采用开局布阵", L"本局我方布阵已记下。对局结束后可在布局窗口保存胜负，供以后的开局推荐使用。", 0);
+    show_app_dialog(hwnd, L"已采用开局布阵", L"本局我方布阵已记下。对局结束后可在主窗口保存胜负，供以后的开局推荐使用。", 0);
 }
 
 static void save_finished_game(HWND hwnd) {
@@ -2498,6 +2499,7 @@ static void create_controls(HWND hwnd) {
     g_btn_recalc = make_button(hwnd, ID_RECALC, L"重算");
     g_btn_apply = make_button(hwnd, ID_APPLY_FLEET, L"应用舰队");
     g_btn_opening = make_button(hwnd, ID_OPENING, L"推荐开局布阵");
+    g_btn_save = make_button(hwnd, ID_SAVE, L"保存本局胜负");
 
     g_fleet_label = CreateWindowW(L"STATIC", L"舰队长度", WS_CHILD | WS_VISIBLE, 0, 0, 10, 10, hwnd, NULL,
                                   GetModuleHandleW(NULL), NULL);
@@ -2617,19 +2619,28 @@ static void show_cell_menu(HWND hwnd, int cell, int screen_x, int screen_y) {
     ReleaseDC(hwnd, measure);
     int row_h = scale_px(34);
     int height = scale_px(12) + row_h * 3;
-    RECT work;
-    SystemParametersInfoW(SPI_GETWORKAREA, 0, &work, 0);
-    if (screen_x + width > work.right - 4) {
-        screen_x = work.right - 4 - width;
+    RECT client_rc;
+    GetClientRect(hwnd, &client_rc);
+    POINT origin = {0, 0};
+    ClientToScreen(hwnd, &origin);
+    RECT bounds = {origin.x, origin.y, origin.x + client_rc.right, origin.y + client_rc.bottom};
+    if (width > bounds.right - bounds.left) {
+        width = bounds.right - bounds.left;
     }
-    if (screen_y + height > work.bottom - 4) {
-        screen_y = work.bottom - 4 - height;
+    if (height > bounds.bottom - bounds.top) {
+        height = bounds.bottom - bounds.top;
     }
-    if (screen_x < work.left + 4) {
-        screen_x = work.left + 4;
+    if (screen_x + width > bounds.right) {
+        screen_x = bounds.right - width;
     }
-    if (screen_y < work.top + 4) {
-        screen_y = work.top + 4;
+    if (screen_y + height > bounds.bottom) {
+        screen_y = bounds.bottom - height;
+    }
+    if (screen_x < bounds.left) {
+        screen_x = bounds.left;
+    }
+    if (screen_y < bounds.top) {
+        screen_y = bounds.top;
     }
     g_popup = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_TOPMOST, L"BattleshipMarkPopup", L"标注格子",
                               WS_POPUP | WS_BORDER, screen_x, screen_y, width, height, hwnd, NULL,
@@ -2891,6 +2902,9 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
         }
         if ((HWND)wParam == hwnd) {
             POINT pt = {GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
+            if (pt.x == -1 && pt.y == -1) {
+                GetCursorPos(&pt);
+            }
             POINT client = pt;
             ScreenToClient(hwnd, &client);
             RECT client_rc;
@@ -2971,6 +2985,8 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
             InvalidateRect(hwnd, NULL, FALSE);
         } else if (id == ID_OPENING) {
             show_layout_window(hwnd);
+        } else if (id == ID_SAVE) {
+            save_finished_game(hwnd);
         }
         return 0;
     }
@@ -3085,8 +3101,31 @@ static void layout_window_refresh(void) {
     g_lay_label_h = 22;
     g_lay_board_x = 16;
     g_lay_board_y = 12 + g_lay_text_h + 8;
-    int btn_h = 30;
-    int btn_band = 52;
+    int btn_pad_x = 20;
+    int btn_pad_y = 7;
+    int label_w = measure_text_w(g_layout_hwnd, g_font, L"采用此布阵");
+    int reset_label_w = measure_text_w(g_layout_hwnd, g_font, L"重置");
+    int close_label_w = measure_text_w(g_layout_hwnd, g_font, L"关闭");
+    if (reset_label_w > label_w) {
+        label_w = reset_label_w;
+    }
+    if (close_label_w > label_w) {
+        label_w = close_label_w;
+    }
+    int btn_w = label_w + btn_pad_x * 2;
+    int btn_h = (g_font_px > 0 ? g_font_px : 18) + btn_pad_y * 2;
+    if (btn_h < 32) {
+        btn_h = 32;
+    }
+    int btn_gap = 8;
+    int btn_need = 16 + btn_w * 3 + btn_gap * 2 + 16;
+    if (btn_need > rc.right && rc.right > 48) {
+        btn_w = (rc.right - 32 - btn_gap * 2) / 3;
+        if (btn_w < label_w + 12) {
+            btn_w = label_w + 12;
+        }
+    }
+    int btn_band = btn_h + 22;
     int bottom_limit = rc.bottom - btn_band;
     int avail_h = bottom_limit - (g_lay_board_y + g_lay_label_h);
     int tray_gap = 8;
@@ -3121,23 +3160,15 @@ static void layout_window_refresh(void) {
         g_lay_tray[s].right = tray_x + len * g_lay_cell;
         g_lay_tray[s].bottom = g_lay_tray[s].top + g_lay_cell;
     }
-    int btn_y = rc.bottom - 46;
-    int reset_w = 108;
-    int adopt_w = 124;
-    int save_w = 132;
-    int close_w = 80;
-    int gap = 8;
-    MoveWindow(g_lay_reset, 16, btn_y, reset_w, btn_h, TRUE);
-    MoveWindow(g_lay_adopt, 16 + reset_w + gap, btn_y, adopt_w, btn_h, TRUE);
-    MoveWindow(g_lay_save, 16 + reset_w + gap + adopt_w + gap, btn_y, save_w, btn_h, TRUE);
-    int close_x = rc.right - 16 - close_w;
-    if (close_x < 16 + reset_w + gap + adopt_w + gap + save_w + gap) {
-        close_x = 16 + reset_w + gap + adopt_w + gap + save_w + gap;
+    int btn_y = rc.bottom - btn_h - 12;
+    if (btn_y < 8) {
+        btn_y = 8;
     }
-    MoveWindow(g_lay_close, close_x, btn_y, close_w, btn_h, TRUE);
+    MoveWindow(g_lay_reset, 16, btn_y, btn_w, btn_h, TRUE);
+    MoveWindow(g_lay_adopt, 16 + btn_w + btn_gap, btn_y, btn_w, btn_h, TRUE);
+    MoveWindow(g_lay_close, 16 + (btn_w + btn_gap) * 2, btn_y, btn_w, btn_h, TRUE);
     apply_font(g_lay_reset, g_font);
     apply_font(g_lay_adopt, g_font);
-    apply_font(g_lay_save, g_font);
     apply_font(g_lay_close, g_font);
     InvalidateRect(g_layout_hwnd, NULL, TRUE);
 }
@@ -3164,13 +3195,10 @@ static LRESULT CALLBACK LayoutProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lP
                                     (HMENU)(INT_PTR)ID_LAY_RESET, GetModuleHandleW(NULL), NULL);
         g_lay_adopt = CreateWindowW(L"BUTTON", L"采用此布阵", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 0, 0, 10, 10, hwnd,
                                     (HMENU)(INT_PTR)ID_LAY_ADOPT, GetModuleHandleW(NULL), NULL);
-        g_lay_save = CreateWindowW(L"BUTTON", L"保存本局胜负", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 0, 0, 10, 10, hwnd,
-                                   (HMENU)(INT_PTR)ID_LAY_SAVE, GetModuleHandleW(NULL), NULL);
         g_lay_close = CreateWindowW(L"BUTTON", L"关闭", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 0, 0, 10, 10, hwnd,
                                     (HMENU)(INT_PTR)ID_LAY_CLOSE, GetModuleHandleW(NULL), NULL);
         SendMessageW(g_lay_reset, WM_SETFONT, (WPARAM)g_font, TRUE);
         SendMessageW(g_lay_adopt, WM_SETFONT, (WPARAM)g_font, TRUE);
-        SendMessageW(g_lay_save, WM_SETFONT, (WPARAM)g_font, TRUE);
         SendMessageW(g_lay_close, WM_SETFONT, (WPARAM)g_font, TRUE);
         return 0;
     }
@@ -3381,8 +3409,6 @@ static LRESULT CALLBACK LayoutProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lP
             layout_window_refresh();
         } else if (id == ID_LAY_ADOPT) {
             adopt_opening(hwnd);
-        } else if (id == ID_LAY_SAVE) {
-            save_finished_game(hwnd);
         } else if (id == ID_LAY_CLOSE) {
             DestroyWindow(hwnd);
         }
