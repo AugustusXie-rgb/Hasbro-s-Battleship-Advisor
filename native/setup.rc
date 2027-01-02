@@ -1,0 +1,4 @@
+#include <windows.h>
+
+201 RCDATA "payload/HasbroBattleshipAdvisor.exe"
+202 RCDATA "payload/hba_algorithm.dll"

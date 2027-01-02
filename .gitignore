@@ -1,0 +1,9 @@
+native/test_engine
+native/libbattleship.so
+native/bs_cli
+native/payload/
+native/setup_res.o
+dist/data/
+__pycache__/
+*.pyc
+*.o
