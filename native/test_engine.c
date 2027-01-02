@@ -393,6 +393,84 @@ int main(void) {
     expect(hist_used == 20, "opening recommendation records that cold-cell history was used");
     expect(hist_cold > plain_cold, "clearly low history hit rate changes opening layout choice");
 
+    BsGameRecord unfinished;
+    memset(&unfinished, 0, sizeof(unfinished));
+    unfinished.outcome = BS_OUTCOME_UNFINISHED;
+    unfinished.win = 0;
+    unfinished.shots = 4;
+    unfinished.n_ships = 5;
+    unfinished.lengths[0] = 5;
+    unfinished.lengths[1] = 4;
+    unfinished.lengths[2] = 3;
+    unfinished.lengths[3] = 3;
+    unfinished.lengths[4] = 2;
+    unfinished.enemy_known = 1;
+    unfinished.enemy_mark[cell(2, 2)] = BS_MARK_HIT;
+    unfinished.enemy_mark[cell(2, 3)] = BS_MARK_MISS;
+    unfinished.shot_n = 2;
+    unfinished.shot_cell[0] = cell(2, 2);
+    unfinished.shot_hit[0] = 1;
+    unfinished.shot_cell[1] = cell(2, 3);
+    unfinished.shot_hit[1] = 0;
+    system("rm -rf /tmp/hba-unfinished-dir && mkdir -p /tmp/hba-unfinished-dir");
+    char unfinished_path[256];
+    expect(bs_game_save_dir(&unfinished, "/tmp/hba-unfinished-dir", unfinished_path, (int)sizeof(unfinished_path)),
+           "unfinished game writes its own file");
+    FILE *unfinished_fp = fopen(unfinished_path, "r");
+    char unfinished_text[2048];
+    size_t unfinished_n = unfinished_fp ? fread(unfinished_text, 1, sizeof(unfinished_text) - 1, unfinished_fp) : 0;
+    if (unfinished_fp) {
+        fclose(unfinished_fp);
+    }
+    unfinished_text[unfinished_n] = 0;
+    expect(strstr(unfinished_text, "result unfinished") != NULL, "unfinished game stores result unfinished");
+    BsGameRecord loaded_unfinished;
+    expect(bs_game_read(&loaded_unfinished, unfinished_path), "unfinished game file reloads");
+    expect(loaded_unfinished.outcome == BS_OUTCOME_UNFINISHED && !loaded_unfinished.win,
+           "reloaded unfinished game keeps the unfinished outcome");
+    expect(loaded_unfinished.enemy_mark[cell(2, 2)] == BS_MARK_HIT &&
+               loaded_unfinished.enemy_mark[cell(2, 3)] == BS_MARK_MISS,
+           "unfinished game keeps the partial enemy positions");
+    BsDatabase unfinished_db;
+    expect(bs_games_load_dir(&unfinished_db, "/tmp/hba-unfinished-dir") && unfinished_db.n == 1,
+           "game directory loads the unfinished game");
+    double unfinished_prior[BS_CELLS];
+    int unfinished_used = 0;
+    bs_enemy_history(&unfinished_db, unfinished_prior, &unfinished_used);
+    expect(unfinished_used == 1 && unfinished_prior[cell(2, 2)] > 0.9, "unfinished game updates shot history");
+    expect(unfinished_prior[cell(2, 3)] < 0.1, "unfinished miss lowers that cell in shot history");
+
+    FILE *old_fp = fopen("/tmp/hba-old-result.hbg", "w");
+    expect(old_fp != NULL, "old result file can be created");
+    if (old_fp) {
+        fprintf(old_fp,
+                "HBA-GAME 1\nresult loss\nshots 2\nfleet 5 5 4 3 3 2\nown 0\nown-occ -\n"
+                "enemy-known 1\nenemy-complete 0\nenemy-board ");
+        for (int i = 0; i < BS_CELLS; i++) {
+            fputc(i == cell(3, 3) ? 'h' : '.', old_fp);
+        }
+        fprintf(old_fp, "\nsunk 0\n");
+        fclose(old_fp);
+    }
+    BsGameRecord old_loss;
+    expect(bs_game_read(&old_loss, "/tmp/hba-old-result.hbg") && old_loss.outcome == BS_OUTCOME_LOSS && !old_loss.win,
+           "older loss file stays readable");
+    old_fp = fopen("/tmp/hba-old-win.hbg", "w");
+    expect(old_fp != NULL, "old win file can be created");
+    if (old_fp) {
+        fprintf(old_fp,
+                "HBA-GAME 1\nresult win\nshots 1\nfleet 5 5 4 3 3 2\nown 0\nown-occ -\n"
+                "enemy-known 1\nenemy-complete 0\nenemy-board ");
+        for (int i = 0; i < BS_CELLS; i++) {
+            fputc(i == cell(5, 5) ? 'm' : '.', old_fp);
+        }
+        fprintf(old_fp, "\nsunk 0\n");
+        fclose(old_fp);
+    }
+    BsGameRecord old_win;
+    expect(bs_game_read(&old_win, "/tmp/hba-old-win.hbg") && old_win.outcome == BS_OUTCOME_WIN && old_win.win,
+           "older win file stays readable");
+
     if (failures) {
         fprintf(stderr, "%d tests failed\n", failures);
         return 1;

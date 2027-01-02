@@ -226,17 +226,8 @@ static void refresh_control_fonts(void) {
     apply_font(g_status, g_font);
     apply_font(g_note, g_font_small);
     apply_font(g_help, g_font_small);
-    apply_font(g_lay_reset, g_font);
-    apply_font(g_lay_adopt, g_font);
-    apply_font(g_lay_close, g_font);
     if (g_layout_hwnd) {
-        RECT rc;
-        GetClientRect(g_layout_hwnd, &rc);
-        g_lay_text_font = (rc.bottom < 640 || rc.right < 760) ? g_font_small : g_font;
-        if (!g_lay_text_font) {
-            g_lay_text_font = g_font;
-        }
-        InvalidateRect(g_layout_hwnd, NULL, FALSE);
+        layout_window_refresh();
     }
 }
 
@@ -738,6 +729,20 @@ static int wrap_text(HDC hdc, const wchar_t *text, int width, int x, int y, int 
                         }
                     }
                     fit = br;
+                }
+                if (fit < remain && fit > 1) {
+                    int rest = remain - fit;
+                    int punct_only = rest > 0 && rest <= 2;
+                    for (int i = 0; punct_only && i < rest; i++) {
+                        wchar_t ch = p[offset + fit + i];
+                        if (ch != L'。' && ch != L'，' && ch != L'、' && ch != L'；' && ch != L'：' && ch != L'）' &&
+                            ch != L'”') {
+                            punct_only = 0;
+                        }
+                    }
+                    if (punct_only) {
+                        fit -= 1;
+                    }
                 }
                 if (draw) {
                     int line_y = y + lines * line_h;
@@ -1813,6 +1818,10 @@ static void draw_side(HDC hdc) {
 #define DLG_YES 2
 #define DLG_NO 3
 #define DLG_CANCEL 4
+#define DLG_UNFINISHED 5
+#define SAVE_WIN 6
+#define SAVE_LOSS 7
+#define SAVE_UNFINISHED 8
 
 static COLORREF opening_ship_color(int ship) {
     static const COLORREF colors[8] = {
@@ -1997,6 +2006,8 @@ static LRESULT CALLBACK DialogProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lP
             g_dialog_result = IDYES;
         } else if (id == DLG_NO) {
             g_dialog_result = IDNO;
+        } else if (id == DLG_UNFINISHED) {
+            g_dialog_result = SAVE_UNFINISHED;
         } else {
             g_dialog_result = IDCANCEL;
         }
@@ -2146,17 +2157,26 @@ static int show_app_dialog(HWND owner, const wchar_t *title, const wchar_t *text
     int btn_h = scale_px(30);
     int btn_y = client_h - scale_px(16) - btn_h;
     if (kind) {
-        int btn_w = scale_px(80);
-        HWND yes = CreateWindowW(L"BUTTON", L"是", WS_CHILD | WS_VISIBLE | BS_DEFPUSHBUTTON, client_w - scale_px(280),
-                                 btn_y, btn_w, btn_h, g_dialog, (HMENU)(INT_PTR)DLG_YES, GetModuleHandleW(NULL), NULL);
-        HWND no = CreateWindowW(L"BUTTON", L"否", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, client_w - scale_px(190), btn_y,
-                                btn_w, btn_h, g_dialog, (HMENU)(INT_PTR)DLG_NO, GetModuleHandleW(NULL), NULL);
-        HWND cancel = CreateWindowW(L"BUTTON", L"取消", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, client_w - scale_px(100),
-                                    btn_y, btn_w, btn_h, g_dialog, (HMENU)(INT_PTR)DLG_CANCEL, GetModuleHandleW(NULL),
-                                    NULL);
-        SendMessageW(yes, WM_SETFONT, (WPARAM)g_font, TRUE);
-        SendMessageW(no, WM_SETFONT, (WPARAM)g_font, TRUE);
-        SendMessageW(cancel, WM_SETFONT, (WPARAM)g_font, TRUE);
+        int btn_gap = scale_px(12);
+        int btn_w = scale_px(108);
+        int need = btn_w * 3 + btn_gap * 2;
+        if (need > client_w - scale_px(32)) {
+            btn_w = (client_w - scale_px(32) - btn_gap * 2) / 3;
+        }
+        int btn_x = (client_w - (btn_w * 3 + btn_gap * 2)) / 2;
+        if (btn_x < scale_px(12)) {
+            btn_x = scale_px(12);
+        }
+        HWND win_btn = CreateWindowW(L"BUTTON", L"胜利", WS_CHILD | WS_VISIBLE | BS_DEFPUSHBUTTON, btn_x, btn_y, btn_w,
+                                     btn_h, g_dialog, (HMENU)(INT_PTR)DLG_YES, GetModuleHandleW(NULL), NULL);
+        HWND loss_btn = CreateWindowW(L"BUTTON", L"失败", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, btn_x + btn_w + btn_gap,
+                                      btn_y, btn_w, btn_h, g_dialog, (HMENU)(INT_PTR)DLG_NO, GetModuleHandleW(NULL), NULL);
+        HWND open_btn = CreateWindowW(L"BUTTON", L"未结束", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
+                                      btn_x + (btn_w + btn_gap) * 2, btn_y, btn_w, btn_h, g_dialog,
+                                      (HMENU)(INT_PTR)DLG_UNFINISHED, GetModuleHandleW(NULL), NULL);
+        SendMessageW(win_btn, WM_SETFONT, (WPARAM)g_font, TRUE);
+        SendMessageW(loss_btn, WM_SETFONT, (WPARAM)g_font, TRUE);
+        SendMessageW(open_btn, WM_SETFONT, (WPARAM)g_font, TRUE);
     } else {
         HWND ok = CreateWindowW(L"BUTTON", L"确定", WS_CHILD | WS_VISIBLE | BS_DEFPUSHBUTTON, client_w - scale_px(116),
                                 btn_y, scale_px(88), btn_h, g_dialog, (HMENU)(INT_PTR)DLG_OK, GetModuleHandleW(NULL),
@@ -2195,7 +2215,7 @@ static void show_help(HWND hwnd) {
              L"主窗口的“推荐开局布阵”打开单独的布局窗口。打开后主窗口仍可操作。布局窗口里可以拖舰标自己摆放，已经放在棋盘上的舰标可以直接拖到新位置，不必先拖回右侧。冲突或越界时舰标留在原位。也可以点“重置”再随机给出一个高胜率布局。\n"
              L"命中后可以继续射击。两艘己方舰相邻时，对方更容易顺着命中格打到旁边的舰。推荐布局会降低这种相邻。官方规则仍允许相邻，相邻布局仍然合法。\n"
              L"五艘己方舰都放下后，点布局窗口里的“采用此布阵”保存这套开局布阵。没有放完时，这套布局不会被当成已采用。“保存本局胜负”在主窗口。\n"
-             L"胜局和败局都会各存成一个本地文件。每局还会记下每一步射击的格子，以及该步是命中还是未命中。某些格子的历史命中率明显偏低时，下一步射击推荐和开局布阵都会考虑这一点。败局即使没有完整敌方布阵，也会保存已记录的命中、未命中和已放下的击沉舰标。\n"
+             L"保存本局时选择胜利、失败或未结束。三种结果都会各存成一个本地文件。每局还会记下每一步射击的格子，以及该步是命中还是未命中。某些格子的历史命中率明显偏低时，下一步射击推荐和开局布阵都会考虑这一点。失败和未结束即使没有完整敌方布阵，也会保存已记录的命中、未命中和已放下的击沉舰标。未结束的对局不计入胜负比较。\n"
              L"对局文件目录：%ls\n"
              L"算法文件：%ls\n\n"
              L"为什么不采用纯贪心\n"
@@ -2286,6 +2306,27 @@ static int g_lay_from_board;
 static int g_lay_vertical;
 static int g_lay_x;
 static int g_lay_y;
+static HFONT g_lay_font;
+static HFONT g_lay_title_font;
+static HFONT g_lay_label_font;
+static int g_lay_font_scale;
+static int g_lay_font_px = 16;
+static int g_lay_title_px = 22;
+static int g_lay_label_px = 15;
+static int g_lay_scroll_x;
+static int g_lay_scroll_y;
+static int g_lay_content_w;
+static int g_lay_content_h;
+static int g_lay_title_y;
+static int g_lay_title_h;
+static int g_lay_text_y;
+static int g_lay_text_x;
+static int g_lay_text_w;
+static int g_lay_btn_y;
+static int g_lay_btn_w;
+static int g_lay_btn_h;
+static int g_lay_pad;
+static int g_lay_fitting;
 
 static void layout_rebuild_cover(void) {
     for (int i = 0; i < BS_CELLS; i++) {
@@ -2436,14 +2477,15 @@ static void adopt_opening(HWND hwnd) {
 
 static void save_finished_game(HWND hwnd) {
     int ans = show_app_dialog(hwnd, L"保存本局",
-                             L"选择“是”表示本局获胜，选择“否”表示本局失败。失败也会保存已记录的命中、未命中、击沉位置，以及每一步射击的格子和结果。每个对局写成单独的本地文件。",
+                             L"选择“胜利”、“失败”或“未结束”。失败和未结束也会保存已记录的命中、未命中、击沉位置，以及每一步射击的格子和结果。每个对局写成单独的本地文件。",
                              1);
-    if (ans != IDYES && ans != IDNO) {
+    if (ans != IDYES && ans != IDNO && ans != SAVE_UNFINISHED) {
         return;
     }
     BsGameRecord rec;
     memset(&rec, 0, sizeof(rec));
-    rec.win = ans == IDYES;
+    rec.outcome = ans == IDYES ? BS_OUTCOME_WIN : ans == SAVE_UNFINISHED ? BS_OUTCOME_UNFINISHED : BS_OUTCOME_LOSS;
+    rec.win = rec.outcome == BS_OUTCOME_WIN;
     rec.has_own = g_own_ready;
     rec.n_ships = g_cfg.n_ships;
     for (int s = 0; s < g_cfg.n_ships; s++) {
@@ -2526,9 +2568,13 @@ static void save_finished_game(HWND hwnd) {
     wchar_t msg[900];
     swprintf(msg, 900,
              L"已保存本局%ls。本地现有 %d 局。\n文件：\n%ls\n%ls\n已记录命中 %d 格、未命中 %d 格、击沉舰标 %d 艘，并记下 %d 步射击。\n%ls",
-             rec.win ? L"胜利" : L"失败", g_db.n, g_last_game_path,
-             rec.has_own ? L"已记录我方布阵，可用于以后的开局比较。"
-                         : L"本局没有采用开局布阵，所以没有保存我方布局。这一局的胜负不会用于以后比较我方布阵。",
+             rec.outcome == BS_OUTCOME_WIN ? L"胜利" : rec.outcome == BS_OUTCOME_UNFINISHED ? L"未结束" : L"失败", g_db.n,
+             g_last_game_path,
+             rec.outcome == BS_OUTCOME_UNFINISHED
+                 ? (rec.has_own ? L"未结束的对局已记下我方布阵和已记录的敌方位置。这一局不计入胜负比较。"
+                                : L"未结束的对局已保存已记录的敌方位置。本局没有采用开局布阵，所以没有保存我方布局。")
+                 : rec.has_own ? L"已记录我方布阵，可用于以后的开局比较。"
+                               : L"本局没有采用开局布阵，所以没有保存我方布局。这一局的胜负不会用于以后比较我方布阵。",
              hits, misses, placed, rec.shot_n,
              rec.enemy_complete ? L"五艘敌舰都已放下，这是完整敌方布阵。"
                                 : L"敌方布阵还不完整，但已记录的位置会用于以后的射击推荐和开局比较。");
@@ -3192,6 +3238,95 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
     return DefWindowProcW(hwnd, msg, wParam, lParam);
 }
 
+static int lay_px(int v) {
+    int n = (v * (g_lay_font_scale > 0 ? g_lay_font_scale : 100) + 50) / 100;
+    return n < 1 ? 1 : n;
+}
+
+static void ensure_layout_fonts(int scale) {
+    if (scale == g_lay_font_scale && g_lay_font && g_lay_title_font && g_lay_label_font) {
+        g_lay_text_font = g_lay_font;
+        return;
+    }
+    int font_px = (16 * scale + 50) / 100;
+    int title_px = (22 * scale + 50) / 100;
+    int label_px = (15 * scale + 50) / 100;
+    if (font_px < 14) {
+        font_px = 14;
+    }
+    if (title_px < 18) {
+        title_px = 18;
+    }
+    if (label_px < 13) {
+        label_px = 13;
+    }
+    HFONT font = CreateFontW(-font_px, 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0,
+                             L"Microsoft YaHei");
+    HFONT title = CreateFontW(-title_px, 0, 0, 0, FW_SEMIBOLD, 0, 0, 0, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0,
+                              L"Microsoft YaHei");
+    HFONT label = CreateFontW(-label_px, 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0,
+                              L"Microsoft YaHei");
+    if (!font || !title || !label) {
+        if (font) {
+            DeleteObject(font);
+        }
+        if (title) {
+            DeleteObject(title);
+        }
+        if (label) {
+            DeleteObject(label);
+        }
+        return;
+    }
+    if (g_lay_font) {
+        DeleteObject(g_lay_font);
+    }
+    if (g_lay_title_font) {
+        DeleteObject(g_lay_title_font);
+    }
+    if (g_lay_label_font) {
+        DeleteObject(g_lay_label_font);
+    }
+    g_lay_font = font;
+    g_lay_title_font = title;
+    g_lay_label_font = label;
+    g_lay_text_font = font;
+    g_lay_font_px = font_px;
+    g_lay_title_px = title_px;
+    g_lay_label_px = label_px;
+    g_lay_font_scale = scale;
+}
+
+static void layout_apply_scrollbars(HWND hwnd, int client_w, int client_h) {
+    SCROLLINFO si;
+    memset(&si, 0, sizeof(si));
+    si.cbSize = sizeof(si);
+    si.fMask = SIF_RANGE | SIF_PAGE | SIF_POS;
+    si.nMin = 0;
+    si.nMax = g_lay_content_h > 0 ? g_lay_content_h - 1 : 0;
+    si.nPage = client_h > 0 ? (UINT)client_h : 1;
+    if (g_lay_scroll_y > g_lay_content_h - client_h) {
+        g_lay_scroll_y = g_lay_content_h - client_h;
+    }
+    if (g_lay_scroll_y < 0) {
+        g_lay_scroll_y = 0;
+    }
+    si.nPos = g_lay_scroll_y;
+    SetScrollInfo(hwnd, SB_VERT, &si, TRUE);
+    si.nMax = g_lay_content_w > 0 ? g_lay_content_w - 1 : 0;
+    si.nPage = client_w > 0 ? (UINT)client_w : 1;
+    if (g_lay_scroll_x > g_lay_content_w - client_w) {
+        g_lay_scroll_x = g_lay_content_w - client_w;
+    }
+    if (g_lay_scroll_x < 0) {
+        g_lay_scroll_x = 0;
+    }
+    si.nPos = g_lay_scroll_x;
+    SetScrollInfo(hwnd, SB_HORZ, &si, TRUE);
+    ShowScrollBar(hwnd, SB_VERT, g_lay_content_h > client_h);
+    ShowScrollBar(hwnd, SB_HORZ, g_lay_content_w > client_w);
+}
+
 static int layout_hit_cell(int x, int y) {
     int c = (x - (g_lay_board_x + g_lay_label_w)) / g_lay_cell;
     int r = (y - (g_lay_board_y + g_lay_label_h)) / g_lay_cell;
@@ -3211,88 +3346,117 @@ static int layout_tray_hit(int x, int y) {
     return -1;
 }
 
-static void layout_window_refresh(void) {
-    if (!g_layout_hwnd) {
-        return;
+static void layout_place_buttons(void) {
+    int gap = lay_px(12);
+    int x = g_lay_board_x > 0 ? g_lay_board_x : g_lay_pad;
+    int y = g_lay_btn_y - g_lay_scroll_y;
+    MoveWindow(g_lay_reset, x - g_lay_scroll_x, y, g_lay_btn_w, g_lay_btn_h, TRUE);
+    MoveWindow(g_lay_adopt, x + g_lay_btn_w + gap - g_lay_scroll_x, y, g_lay_btn_w, g_lay_btn_h, TRUE);
+    MoveWindow(g_lay_close, x + (g_lay_btn_w + gap) * 2 - g_lay_scroll_x, y, g_lay_btn_w, g_lay_btn_h, TRUE);
+    apply_font(g_lay_reset, g_lay_font ? g_lay_font : g_font);
+    apply_font(g_lay_adopt, g_lay_font ? g_lay_font : g_font);
+    apply_font(g_lay_close, g_lay_font ? g_lay_font : g_font);
+}
+
+static void layout_apply_scale_metrics(HWND hwnd, int client_w, int scale) {
+    ensure_layout_fonts(scale);
+    g_lay_pad = lay_px(18);
+    g_lay_title_h = g_lay_title_px + lay_px(8);
+    g_lay_label_w = g_lay_label_px + lay_px(14);
+    g_lay_label_h = g_lay_label_px + lay_px(10);
+    int text_w = client_w - g_lay_pad * 2 - lay_px(28);
+    if (text_w < 80) {
+        text_w = client_w > 36 ? client_w - 36 : 80;
     }
-    RECT rc;
-    GetClientRect(g_layout_hwnd, &rc);
-    int text_w = rc.right - 40;
-    if (text_w < 40) {
-        text_w = rc.right > 16 ? rc.right - 16 : 40;
+    g_lay_text_x = g_lay_pad;
+    g_lay_text_w = text_w;
+    g_lay_text_h = wrapped_text_height(hwnd, g_lay_font ? g_lay_font : g_font, g_layout_text, text_w);
+    if (g_lay_text_h < g_lay_font_px + lay_px(8)) {
+        g_lay_text_h = g_lay_font_px + lay_px(8);
     }
-    g_lay_text_font = (rc.bottom < 640 || rc.right < 760) ? g_font_small : g_font;
-    if (!g_lay_text_font) {
-        g_lay_text_font = g_font;
+}
+
+static int layout_button_height(void) {
+    int btn_h = g_lay_font_px + lay_px(16);
+    if (btn_h < lay_px(32)) {
+        btn_h = lay_px(32);
     }
-    g_lay_text_h = wrapped_text_height(g_layout_hwnd, g_lay_text_font, g_layout_text, text_w);
-    if (g_lay_text_h < 36) {
-        g_lay_text_h = 36;
-    }
-    g_lay_label_w = 24;
-    g_lay_label_h = 22;
-    g_lay_board_x = 16;
-    g_lay_board_y = 12 + g_lay_text_h + 8;
-    int btn_pad_x = 20;
-    int btn_pad_y = 7;
-    int label_w = measure_text_w(g_layout_hwnd, g_font, L"采用此布阵");
-    int reset_label_w = measure_text_w(g_layout_hwnd, g_font, L"重置");
-    int close_label_w = measure_text_w(g_layout_hwnd, g_font, L"关闭");
-    if (reset_label_w > label_w) {
-        label_w = reset_label_w;
-    }
-    if (close_label_w > label_w) {
-        label_w = close_label_w;
-    }
-    int btn_w = label_w + btn_pad_x * 2;
-    int btn_h = (g_font_px > 0 ? g_font_px : 18) + btn_pad_y * 2;
-    if (btn_h < 32) {
-        btn_h = 32;
-    }
-    int btn_gap = 8;
-    int btn_need = 16 + btn_w * 3 + btn_gap * 2 + 16;
-    if (btn_need > rc.right && rc.right > 48) {
-        btn_w = (rc.right - 32 - btn_gap * 2) / 3;
-        if (btn_w < label_w + 12) {
-            btn_w = label_w + 12;
-        }
-    }
-    int btn_band = btn_h + 22;
-    int bottom_limit = rc.bottom - btn_band;
-    int avail_h = bottom_limit - (g_lay_board_y + g_lay_label_h);
-    int tray_gap = 8;
-    int name_w = measure_text_w(g_layout_hwnd, g_font, L"航空母舰(5)");
-    int small_name_w = measure_text_w(g_layout_hwnd, g_font_small, L"航空母舰(5)");
-    if (small_name_w > name_w) {
-        name_w = small_name_w;
-    }
-    if (name_w < 96) {
-        name_w = 96;
-    }
-    name_w += 8;
-    int avail_w = rc.right - g_lay_board_x - g_lay_label_w - 18 - name_w - 12;
-    int cell = 30;
-    if (avail_h > 0 && avail_h / BS_SIZE < cell) {
-        cell = avail_h / BS_SIZE;
-    }
-    if (avail_w > 0 && avail_w / (BS_SIZE + 5) < cell) {
-        cell = avail_w / (BS_SIZE + 5);
+    return btn_h;
+}
+
+static void layout_measure(HWND hwnd, int client_w, int client_h, int scale) {
+    int longest = longest_ship_len();
+    layout_apply_scale_metrics(hwnd, client_w, scale);
+    int name_w = measure_text_w(hwnd, g_lay_font ? g_lay_font : g_font, L"航空母舰(5)") + lay_px(12);
+    int tray_gap = lay_px(10);
+    int btn_h = layout_button_height();
+    int reserved_h = g_lay_pad + g_lay_title_h + lay_px(6) + g_lay_text_h + lay_px(14) + g_lay_label_h + lay_px(16) +
+                     btn_h + g_lay_pad;
+    int avail_h = client_h - reserved_h;
+    int avail_w = client_w - g_lay_pad * 2 - g_lay_label_w - lay_px(22) - name_w;
+    int fit_h = avail_h > 0 ? avail_h / BS_SIZE : 22;
+    int fit_w = avail_w > 0 ? avail_w / (BS_SIZE + longest) : 22;
+    int cell = fit_h < fit_w ? fit_h : fit_w;
+    if (cell > 96) {
+        cell = 96;
     }
     if (cell < 18) {
         cell = 18;
     }
-    if (cell < 26) {
-        tray_gap = 4;
+    if (cell < 22 && fit_h >= 22 && fit_w >= 22) {
+        cell = 22;
     }
-    int tray_h = g_cfg.n_ships * cell + (g_cfg.n_ships - 1) * tray_gap;
-    while (cell > 16 && tray_h > avail_h) {
+    int need_w = g_lay_pad + g_lay_label_w + BS_SIZE * cell + lay_px(22) + longest * cell + name_w + g_lay_pad;
+    while (cell > 18 && need_w > client_w) {
         cell--;
-        tray_gap = cell < 26 ? 4 : 8;
-        tray_h = g_cfg.n_ships * cell + (g_cfg.n_ships - 1) * tray_gap;
+        need_w = g_lay_pad + g_lay_label_w + BS_SIZE * cell + lay_px(22) + longest * cell + name_w + g_lay_pad;
     }
     g_lay_cell = cell;
-    int tray_x = g_lay_board_x + g_lay_label_w + BS_SIZE * g_lay_cell + 18;
-    int tray_y = g_lay_board_y + g_lay_label_h;
+    int btn_label = measure_text_w(hwnd, g_lay_font ? g_lay_font : g_font, L"采用此布阵");
+    int reset_w = measure_text_w(hwnd, g_lay_font ? g_lay_font : g_font, L"重置");
+    int close_w = measure_text_w(hwnd, g_lay_font ? g_lay_font : g_font, L"关闭");
+    if (reset_w > btn_label) {
+        btn_label = reset_w;
+    }
+    if (close_w > btn_label) {
+        btn_label = close_w;
+    }
+    g_lay_btn_h = layout_button_height();
+    int btn_gap = lay_px(12);
+    int board_span = g_lay_label_w + BS_SIZE * g_lay_cell;
+    g_lay_btn_w = (board_span - btn_gap * 2) / 3;
+    if (g_lay_btn_w < btn_label + lay_px(24)) {
+        g_lay_btn_w = btn_label + lay_px(24);
+    }
+    int btn_row = g_lay_btn_w * 3 + btn_gap * 2;
+    if (btn_row > client_w - g_lay_pad * 2 && client_w > g_lay_pad * 2 + 36) {
+        int fitted = (client_w - g_lay_pad * 2 - btn_gap * 2) / 3;
+        if (fitted >= btn_label + lay_px(16)) {
+            g_lay_btn_w = fitted;
+            btn_row = g_lay_btn_w * 3 + btn_gap * 2;
+        }
+    }
+    g_lay_title_y = g_lay_pad;
+    g_lay_text_y = g_lay_title_y + g_lay_title_h + lay_px(6);
+    g_lay_board_x = g_lay_pad;
+    {
+        int body_w = g_lay_label_w + BS_SIZE * g_lay_cell + lay_px(22) + longest * g_lay_cell + name_w;
+        if (client_w > body_w + g_lay_pad * 2) {
+            g_lay_board_x = (client_w - body_w) / 2;
+            if (g_lay_board_x < g_lay_pad) {
+                g_lay_board_x = g_lay_pad;
+            }
+        }
+    }
+    g_lay_board_y = g_lay_text_y + g_lay_text_h + lay_px(14);
+    int board_h = g_lay_label_h + BS_SIZE * g_lay_cell;
+    int tray_h = g_cfg.n_ships * g_lay_cell + (g_cfg.n_ships - 1) * tray_gap;
+    int body_h = board_h > tray_h ? board_h : tray_h;
+    int tray_x = g_lay_board_x + g_lay_label_w + BS_SIZE * g_lay_cell + lay_px(22);
+    int tray_y = g_lay_board_y + g_lay_label_h + (body_h - tray_h) / 2;
+    if (tray_y < g_lay_board_y + g_lay_label_h) {
+        tray_y = g_lay_board_y + g_lay_label_h;
+    }
     for (int s = 0; s < g_cfg.n_ships; s++) {
         int len = g_cfg.lengths[s];
         g_lay_tray[s].left = tray_x;
@@ -3300,16 +3464,51 @@ static void layout_window_refresh(void) {
         g_lay_tray[s].right = tray_x + len * g_lay_cell;
         g_lay_tray[s].bottom = g_lay_tray[s].top + g_lay_cell;
     }
-    int btn_y = rc.bottom - btn_h - 12;
-    if (btn_y < 8) {
-        btn_y = 8;
+    g_lay_btn_y = g_lay_board_y + body_h + lay_px(16);
+    int content_w = tray_x + longest * g_lay_cell + name_w + g_lay_pad;
+    int board_right = g_lay_board_x + board_span + g_lay_pad;
+    if (board_right > content_w) {
+        content_w = board_right;
     }
-    MoveWindow(g_lay_reset, 16, btn_y, btn_w, btn_h, TRUE);
-    MoveWindow(g_lay_adopt, 16 + btn_w + btn_gap, btn_y, btn_w, btn_h, TRUE);
-    MoveWindow(g_lay_close, 16 + (btn_w + btn_gap) * 2, btn_y, btn_w, btn_h, TRUE);
-    apply_font(g_lay_reset, g_font);
-    apply_font(g_lay_adopt, g_font);
-    apply_font(g_lay_close, g_font);
+    if (g_lay_board_x + btn_row + g_lay_pad > content_w) {
+        content_w = g_lay_board_x + btn_row + g_lay_pad;
+    }
+    if (g_lay_text_x + g_lay_text_w + g_lay_pad > content_w) {
+        content_w = g_lay_text_x + g_lay_text_w + g_lay_pad;
+    }
+    g_lay_content_w = content_w;
+    g_lay_content_h = g_lay_btn_y + g_lay_btn_h + g_lay_pad;
+}
+
+static void layout_window_refresh(void) {
+    if (!g_layout_hwnd || g_lay_fitting) {
+        return;
+    }
+    g_lay_fitting = 1;
+    RECT rc;
+    GetClientRect(g_layout_hwnd, &rc);
+    int client_w = rc.right;
+    int client_h = rc.bottom;
+    int scale_w = client_w * 100 / 860;
+    int scale_h = client_h * 100 / 860;
+    int scale = scale_w < scale_h ? scale_w : scale_h;
+    if (scale < 88) {
+        scale = 88;
+    }
+    if (scale > 210) {
+        scale = 210;
+    }
+    layout_measure(g_layout_hwnd, client_w, client_h, scale);
+    layout_apply_scrollbars(g_layout_hwnd, client_w, client_h);
+    GetClientRect(g_layout_hwnd, &rc);
+    if (rc.right != client_w || rc.bottom != client_h) {
+        client_w = rc.right;
+        client_h = rc.bottom;
+        layout_measure(g_layout_hwnd, client_w, client_h, scale);
+        layout_apply_scrollbars(g_layout_hwnd, client_w, client_h);
+    }
+    layout_place_buttons();
+    g_lay_fitting = 0;
     InvalidateRect(g_layout_hwnd, NULL, FALSE);
 }
 
@@ -3345,10 +3544,68 @@ static LRESULT CALLBACK LayoutProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lP
     case WM_SIZE:
         layout_window_refresh();
         return 0;
+    case WM_VSCROLL:
+    case WM_HSCROLL: {
+        int bar = msg == WM_VSCROLL ? SB_VERT : SB_HORZ;
+        int *pos = msg == WM_VSCROLL ? &g_lay_scroll_y : &g_lay_scroll_x;
+        SCROLLINFO si;
+        memset(&si, 0, sizeof(si));
+        si.cbSize = sizeof(si);
+        si.fMask = SIF_ALL;
+        GetScrollInfo(hwnd, bar, &si);
+        int next = *pos;
+        switch (LOWORD(wParam)) {
+        case SB_LINEUP:
+            next -= 24;
+            break;
+        case SB_LINEDOWN:
+            next += 24;
+            break;
+        case SB_PAGEUP:
+            next -= (int)si.nPage;
+            break;
+        case SB_PAGEDOWN:
+            next += (int)si.nPage;
+            break;
+        case SB_THUMBTRACK:
+        case SB_THUMBPOSITION:
+            next = si.nTrackPos;
+            break;
+        default:
+            break;
+        }
+        int limit = si.nMax - (int)si.nPage + 1;
+        if (limit < 0) {
+            limit = 0;
+        }
+        if (next < 0) {
+            next = 0;
+        }
+        if (next > limit) {
+            next = limit;
+        }
+        *pos = next;
+        RECT rc;
+        GetClientRect(hwnd, &rc);
+        layout_apply_scrollbars(hwnd, rc.right, rc.bottom);
+        layout_place_buttons();
+        InvalidateRect(hwnd, NULL, FALSE);
+        return 0;
+    }
+    case WM_MOUSEWHEEL: {
+        int delta = GET_WHEEL_DELTA_WPARAM(wParam);
+        g_lay_scroll_y -= (delta / WHEEL_DELTA) * 48;
+        RECT rc;
+        GetClientRect(hwnd, &rc);
+        layout_apply_scrollbars(hwnd, rc.right, rc.bottom);
+        layout_place_buttons();
+        InvalidateRect(hwnd, NULL, FALSE);
+        return 0;
+    }
     case WM_GETMINMAXINFO: {
         MINMAXINFO *mmi = (MINMAXINFO *)lParam;
-        mmi->ptMinTrackSize.x = 700;
-        mmi->ptMinTrackSize.y = 560;
+        mmi->ptMinTrackSize.x = 560;
+        mmi->ptMinTrackSize.y = 460;
         return 0;
     }
     case WM_ERASEBKGND:
@@ -3373,21 +3630,19 @@ static LRESULT CALLBACK LayoutProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lP
         FillRect(mem, &rc, bg);
         DeleteObject(bg);
         SetBkMode(mem, TRANSPARENT);
+        SetViewportOrgEx(mem, -g_lay_scroll_x, -g_lay_scroll_y, NULL);
         SetTextColor(mem, RGB(30, 30, 30));
-        SelectObject(mem, g_lay_text_font ? g_lay_text_font : g_font);
+        SelectObject(mem, g_lay_title_font ? g_lay_title_font : g_font_title);
+        TextOutW(mem, g_lay_pad, g_lay_title_y, L"开局布阵", 4);
+        SelectObject(mem, g_lay_font ? g_lay_font : g_font);
         g_wrap_unclipped = 1;
-        {
-            int lay_text_w = rc.right - 40;
-            if (lay_text_w < 40) {
-                lay_text_w = rc.right > 16 ? rc.right - 16 : 40;
-            }
-            wrap_text(mem, g_layout_text, lay_text_w, 16, 12, text_line_height(mem), 1);
-        }
+        wrap_text(mem, g_layout_text, g_lay_text_w > 40 ? g_lay_text_w : 40, g_lay_text_x, g_lay_text_y,
+                  text_line_height(mem), 1);
         g_wrap_unclipped = 0;
 
         int board_x = g_lay_board_x + g_lay_label_w;
         int board_y = g_lay_board_y + g_lay_label_h;
-        SelectObject(mem, g_font_small);
+        SelectObject(mem, g_lay_label_font ? g_lay_label_font : g_font_small);
         for (int c = 0; c < BS_SIZE; c++) {
             wchar_t lab[4];
             swprintf(lab, 4, L"%d", c + 1);
@@ -3419,7 +3674,7 @@ static LRESULT CALLBACK LayoutProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lP
                 DeleteObject(pen);
             }
         }
-        SelectObject(mem, g_lay_cell < 26 ? g_font_small : g_font);
+        SelectObject(mem, g_lay_font ? g_lay_font : g_font);
         for (int s = 0; s < g_cfg.n_ships; s++) {
             int placed = g_lay_icon[s].placed && !(g_lay_drag == s && g_lay_from_board);
             COLORREF fill = placed || (g_lay_drag == s && !g_lay_icon[s].placed) ? RGB(176, 176, 176) : RGB(46, 92, 138);
@@ -3429,7 +3684,11 @@ static LRESULT CALLBACK LayoutProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lP
             layout_draw_ship(mem, g_lay_tray[s].left, g_lay_tray[s].top, g_cfg.lengths[s], 0, fill);
             const wchar_t *name = s < 5 ? SHIP_NAMES[s] : L"自定义舰";
             SetTextColor(mem, placed ? RGB(120, 120, 120) : RGB(30, 30, 30));
-            TextOutW(mem, g_lay_tray[s].right + 8, g_lay_tray[s].top + (g_lay_cell > 22 ? 6 : 2), name, (int)wcslen(name));
+            int name_y = g_lay_tray[s].top + (g_lay_cell - g_lay_font_px) / 2;
+            if (name_y < g_lay_tray[s].top) {
+                name_y = g_lay_tray[s].top;
+            }
+            TextOutW(mem, g_lay_tray[s].right + lay_px(8), name_y, name, (int)wcslen(name));
         }
         if (g_lay_drag >= 0) {
             int len = g_cfg.lengths[g_lay_drag];
@@ -3464,6 +3723,7 @@ static LRESULT CALLBACK LayoutProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lP
             }
             layout_draw_ship(mem, gx, gy, len, g_lay_vertical, fill);
         }
+        SetViewportOrgEx(mem, 0, 0, NULL);
         BitBlt(hdc, ps.rcPaint.left, ps.rcPaint.top, ps.rcPaint.right - ps.rcPaint.left,
                ps.rcPaint.bottom - ps.rcPaint.top, mem, ps.rcPaint.left, ps.rcPaint.top, SRCCOPY);
         SelectObject(mem, old_bmp);
@@ -3473,8 +3733,8 @@ static LRESULT CALLBACK LayoutProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lP
         return 0;
     }
     case WM_LBUTTONDOWN: {
-        int x = GET_X_LPARAM(lParam);
-        int y = GET_Y_LPARAM(lParam);
+        int x = GET_X_LPARAM(lParam) + g_lay_scroll_x;
+        int y = GET_Y_LPARAM(lParam) + g_lay_scroll_y;
         int tray = layout_tray_hit(x, y);
         int cell = layout_hit_cell(x, y);
         if (tray >= 0) {
@@ -3503,8 +3763,8 @@ static LRESULT CALLBACK LayoutProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lP
     }
     case WM_MOUSEMOVE:
         if (g_lay_drag >= 0) {
-            g_lay_x = GET_X_LPARAM(lParam);
-            g_lay_y = GET_Y_LPARAM(lParam);
+            g_lay_x = GET_X_LPARAM(lParam) + g_lay_scroll_x;
+            g_lay_y = GET_Y_LPARAM(lParam) + g_lay_scroll_y;
             InvalidateRect(hwnd, NULL, FALSE);
             UpdateWindow(hwnd);
         }
@@ -3524,8 +3784,8 @@ static LRESULT CALLBACK LayoutProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lP
             int vertical = g_lay_vertical;
             g_lay_drag = -1;
             ReleaseCapture();
-            int x = GET_X_LPARAM(lParam);
-            int y = GET_Y_LPARAM(lParam);
+            int x = GET_X_LPARAM(lParam) + g_lay_scroll_x;
+            int y = GET_Y_LPARAM(lParam) + g_lay_scroll_y;
             int cell = layout_hit_cell(x, y);
             if (from_board) {
                 if (cell < 0) {
@@ -3614,6 +3874,8 @@ static LRESULT CALLBACK LayoutProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lP
             g_layout_hwnd = NULL;
         }
         g_lay_drag = -1;
+        g_lay_scroll_x = 0;
+        g_lay_scroll_y = 0;
         return 0;
     }
     return DefWindowProcW(hwnd, msg, wParam, lParam);
@@ -3643,8 +3905,8 @@ static void show_layout_window(HWND owner) {
     }
     RECT work;
     SystemParametersInfoW(SPI_GETWORKAREA, 0, &work, 0);
-    int width = 860;
-    int height = 700;
+    int width = 900;
+    int height = 960;
     int x = work.right - width - 16;
     int y = work.top + 24;
     if (owner && !IsZoomed(owner)) {
@@ -3663,8 +3925,12 @@ static void show_layout_window(HWND owner) {
             } else if (work_w - margin * 2 - gap - width >= 900) {
                 owner_w = work_w - margin * 2 - gap - width;
             } else {
-                width = 700;
+                width = 780;
                 owner_w = work_w - margin * 2 - gap - width;
+                if (owner_w < 1000 && work_w - margin * 2 - gap - 700 >= 1000) {
+                    owner_w = 1000;
+                    width = work_w - margin * 2 - gap - owner_w;
+                }
                 if (owner_w < 640) {
                     owner_w = 640;
                 }
@@ -3707,8 +3973,9 @@ static void show_layout_window(HWND owner) {
     if (y < work.top + 8) {
         y = work.top + 8;
     }
-    g_layout_hwnd = CreateWindowW(L"BattleshipLayout", L"开局布阵", WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN, x, y, width,
-                                  height, NULL, NULL, GetModuleHandleW(NULL), NULL);
+    g_layout_hwnd = CreateWindowW(L"BattleshipLayout", L"开局布阵",
+                                  WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN | WS_VSCROLL | WS_HSCROLL, x, y, width, height,
+                                  NULL, NULL, GetModuleHandleW(NULL), NULL);
     ShowWindow(g_layout_hwnd, SW_SHOW);
     UpdateWindow(g_layout_hwnd);
     layout_window_refresh();

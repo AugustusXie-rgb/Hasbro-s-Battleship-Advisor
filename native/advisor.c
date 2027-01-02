@@ -50,7 +50,10 @@ static int parse_occ(const char *text, unsigned char *occ) {
 }
 
 static void normalize_record(BsGameRecord *rec) {
-    rec->win = rec->win ? 1 : 0;
+    if (rec->outcome != BS_OUTCOME_WIN && rec->outcome != BS_OUTCOME_UNFINISHED) {
+        rec->outcome = rec->win ? BS_OUTCOME_WIN : BS_OUTCOME_LOSS;
+    }
+    rec->win = rec->outcome == BS_OUTCOME_WIN ? 1 : 0;
     rec->has_own = rec->has_own ? 1 : 0;
     rec->enemy_complete = rec->enemy_complete ? 1 : 0;
     if (rec->n_ships <= 0 || rec->n_ships > BS_MAX_SHIPS) {
@@ -108,6 +111,9 @@ static int parse_hba1_line(const char *line, BsGameRecord *rec) {
     if (got != 6) {
         return 0;
     }
+    rec->outcome = rec->win == BS_OUTCOME_UNFINISHED ? BS_OUTCOME_UNFINISHED
+                   : rec->win                         ? BS_OUTCOME_WIN
+                                                      : BS_OUTCOME_LOSS;
     if (rec->has_own && !parse_occ(own, rec->own_occ)) {
         return 0;
     }
@@ -129,7 +135,16 @@ static int read_game_fp(FILE *fp, BsGameRecord *rec) {
     int shot_read = 0;
     while (fgets(line, sizeof(line), fp)) {
         if (strncmp(line, "result ", 7) == 0) {
-            rec->win = strstr(line, "win") != NULL;
+            if (strstr(line, "unfinished") != NULL) {
+                rec->outcome = BS_OUTCOME_UNFINISHED;
+                rec->win = 0;
+            } else if (strstr(line, "win") != NULL) {
+                rec->outcome = BS_OUTCOME_WIN;
+                rec->win = 1;
+            } else {
+                rec->outcome = BS_OUTCOME_LOSS;
+                rec->win = 0;
+            }
         } else if (strncmp(line, "shots ", 6) == 0) {
             rec->shots = atoi(line + 6);
         } else if (strncmp(line, "fleet ", 6) == 0) {
@@ -224,7 +239,9 @@ static int write_game_fp(FILE *fp, const BsGameRecord *src) {
     BsGameRecord rec = *src;
     normalize_record(&rec);
     fprintf(fp, "HBA-GAME 1\n");
-    fprintf(fp, "result %s\n", rec.win ? "win" : "loss");
+    fprintf(fp, "result %s\n", rec.outcome == BS_OUTCOME_WIN         ? "win"
+                               : rec.outcome == BS_OUTCOME_UNFINISHED ? "unfinished"
+                                                                      : "loss");
     fprintf(fp, "shots %d\n", rec.shots);
     fprintf(fp, "fleet %d", rec.n_ships);
     for (int s = 0; s < rec.n_ships; s++) {
@@ -449,7 +466,8 @@ int bs_db_store(const BsDatabase *db, const char *path) {
         }
         own[BS_CELLS] = 0;
         enemy[BS_CELLS] = 0;
-        fprintf(fp, "game win=%d shots=%d own=%d enemy=%d %s %s\n", rec->win, rec->shots, rec->has_own,
+        fprintf(fp, "game win=%d shots=%d own=%d enemy=%d %s %s\n",
+                rec->outcome == BS_OUTCOME_UNFINISHED ? BS_OUTCOME_UNFINISHED : rec->win, rec->shots, rec->has_own,
                 rec->enemy_complete, own, enemy);
     }
     fclose(fp);
@@ -533,7 +551,8 @@ int bs_db_store_w(const BsDatabase *db, const wchar_t *path) {
         }
         own[BS_CELLS] = 0;
         enemy[BS_CELLS] = 0;
-        fprintf(fp, "game win=%d shots=%d own=%d enemy=%d %s %s\n", rec->win, rec->shots, rec->has_own,
+        fprintf(fp, "game win=%d shots=%d own=%d enemy=%d %s %s\n",
+                rec->outcome == BS_OUTCOME_UNFINISHED ? BS_OUTCOME_UNFINISHED : rec->win, rec->shots, rec->has_own,
                 rec->enemy_complete, own, enemy);
     }
     fclose(fp);
@@ -1523,12 +1542,12 @@ int bs_recommend_opening(const BsConfig *cfg, const BsDatabase *db, unsigned see
         int need = ship_cells > 4 ? ship_cells - 5 : ship_cells;
         if (db) {
             for (int g = 0; g < db->n; g++) {
-                if (!db->games[g].has_own) {
+                if (!db->games[g].has_own || db->games[g].outcome == BS_OUTCOME_UNFINISHED) {
                     continue;
                 }
                 if (occ_overlap(occ, db->games[g].own_occ) >= need) {
                     similar_n++;
-                    similar_wins += db->games[g].win ? 1 : 0;
+                    similar_wins += db->games[g].outcome == BS_OUTCOME_WIN ? 1 : 0;
                 }
             }
         }

@@ -31,6 +31,10 @@ typedef struct {
     int vertical[BS_MAX_SHIPS];
 } BsLayout;
 
+#define BS_OUTCOME_LOSS 0
+#define BS_OUTCOME_WIN 1
+#define BS_OUTCOME_UNFINISHED 2
+
 typedef struct {
     int win;
     int shots;
@@ -50,6 +54,7 @@ typedef struct {
     int shot_n;
     int shot_cell[BS_CELLS];
     unsigned char shot_hit[BS_CELLS];
+    int outcome; /* BS_OUTCOME_LOSS / WIN / UNFINISHED. Older files only have win. */
 } BsGameRecord;
 
 typedef struct {

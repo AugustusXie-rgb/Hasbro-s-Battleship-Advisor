@@ -45,7 +45,7 @@ step 4 5 0
 
 字段：
 
-- `result`：`win` 或 `loss`。
+- `result`：`win`、`loss` 或 `unfinished`。`win` 是胜利，`loss` 是失败，`unfinished` 是未结束。旧文件只有 `win` 和 `loss`，仍然可以读取。未结束的对局会保存已经记下的敌方位置，但不计入胜负比较。
 - `shots`：本局已标注的格子数。
 - `fleet`：舰数，后面跟每艘舰长。
 - `own`：`1` 表示记下了我方布阵。
